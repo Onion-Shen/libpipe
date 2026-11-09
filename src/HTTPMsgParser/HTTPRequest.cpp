@@ -1,86 +1,94 @@
 #include "HTTPRequest.h"
-#include "UtilDef.h"
-#include "Strings.h"
 
-HTTPRequest::HTTPRequest()
-{
-    method = std::string();
-    path = std::string();
-    version = std::string();
+#include "HTTPCommon.h"
 
-    header = nullptr;
-
-    body = std::basic_string<Util::byte>();
-}
-
-HTTPRequest::~HTTPRequest()
-{
-    if (header)
-    {
-        header->clear();
-        delete header;
-        header = nullptr;
-    }
-}
+#include <utility>
 
 void HTTPRequest::initParameter()
 {
     method.clear();
     path.clear();
     version.clear();
-
-    if (header)
-    {
-        header->clear();
-    }
-
+    header.clear();
     body.clear();
 }
 
-void HTTPRequest::addRequestHeader(std::string key,std::string value)
+void HTTPRequest::addRequestHeader(std::string key, std::string value)
 {
-    if (!key.empty() && !value.empty())
+    if (key.empty() || !http::isValidHeaderText(key) || !http::isValidHeaderText(value))
     {
-        if (!header)
-        {
-            header = new std::map<std::string,std::string>();
-        }
-        header->insert({key,value});
+        return;
     }
+    header[std::move(key)] = std::move(value);
 }
 
-void HTTPRequest::setRequestLine(std::string _method,std::string _path,std::string _version)
+void HTTPRequest::setRequestLine(std::string _method, std::string _path, std::string _version)
 {
     method = std::move(_method);
     path = std::move(_path);
     version = std::move(_version);
 }
 
-std::string HTTPRequest::toRequestMessage()
+void HTTPRequest::setBody(std::string_view data)
 {
-    auto requestLine = Strings::join({method, path, version}, std::string(" "));
-
-    auto headerStr = std::string();
-    if (header && !header->empty())
-    {
-        for (auto pair : *header)
-        {
-            headerStr += pair.first + ": " + pair.second + "\r\n";
-        }
-    }
-
-    auto requestBody = std::string(body.begin(), body.end());
-    return Strings::join({requestLine, headerStr, requestBody}, std::string("\r\n"));
+    body.assign(data.data(), data.size());
 }
 
-std::ostream & operator << (std::ostream &os,HTTPRequest *res)
+const std::string *HTTPRequest::headerValue(std::string_view name) const
 {
-    os<<*res;
+    return http::findHeader(header, name);
+}
+
+bool HTTPRequest::hasHeader(std::string_view name) const
+{
+    return headerValue(name) != nullptr;
+}
+
+std::string HTTPRequest::bodyString() const
+{
+    return body;
+}
+
+std::string HTTPRequest::toRequestMessage() const
+{
+    auto line = method + " " + path + " " + version;
+
+    std::string message;
+    message.reserve(line.size() + body.size() + 64);
+    message += line;
+    message += "\r\n";
+    for (const auto &[key, value] : header)
+    {
+        message += key;
+        message += ": ";
+        message += value;
+        message += "\r\n";
+    }
+
+    const bool bodyMethod = method == "POST" || method == "PUT" || method == "PATCH";
+    if ((bodyMethod || !body.empty()) && !hasHeader("Content-Length") && !hasHeader("Transfer-Encoding"))
+    {
+        message += "Content-Length: ";
+        message += std::to_string(body.size());
+        message += "\r\n";
+    }
+
+    message += "\r\n";
+    message += body;
+    return message;
+}
+
+std::ostream &operator<<(std::ostream &os, const HTTPRequest &request)
+{
+    os << request.toRequestMessage();
     return os;
 }
 
-std::ostream & operator << (std::ostream &os,HTTPRequest& res)
+std::ostream &operator<<(std::ostream &os, const HTTPRequest *request)
 {
-    os<<res.toRequestMessage();
+    if (request)
+    {
+        os << *request;
+    }
     return os;
 }

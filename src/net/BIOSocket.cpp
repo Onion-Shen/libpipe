@@ -1,27 +1,20 @@
 #include "BIOSocket.h"
+
 #include <openssl/err.h>
+#include <openssl/x509v3.h>
+
 #include <algorithm>
-#include <fcntl.h>
 
-BIOSocket::BIOSocket(bool _isViaSSL)
+BIOSocket::BIOSocket(bool _isViaSSL) : isViaSSL(_isViaSSL)
 {
-    OpenSSL_add_all_algorithms();
-    ERR_load_BIO_strings();
-    SSL_load_error_strings();
-    SSL_library_init();
-
-    ssl = nullptr;
-    sslCtx = nullptr;
-    socketBIO = nullptr;
-    isViaSSL = _isViaSSL;
 }
 
 BIOSocket::~BIOSocket()
 {
+    close();
+
     if (ssl)
     {
-        close();
-
         SSL_free(ssl);
         ssl = nullptr;
     }
@@ -40,8 +33,6 @@ BIOSocket::~BIOSocket()
         }
         socketBIO = nullptr;
     }
-
-    ERR_free_strings();
 }
 
 bool BIOSocket::close()
@@ -51,56 +42,56 @@ bool BIOSocket::close()
         return true;
     }
 
-    //shut down ssl (1:success,0:Unidirectional closed,-1:error)
     auto code = SSL_shutdown(ssl);
     if (code == -1)
     {
-        auto err = ERR_reason_error_string(ERR_get_error());
-        if (err)
+        auto error = ERR_reason_error_string(ERR_get_error());
+        if (error)
         {
-            auto reason = "SSL_shutdown() error : " + std::string(err);
-            throwError(reason);
+            throwError("SSL_shutdown() error: " + std::string(error));
         }
         return false;
     }
-
     return true;
 }
 
 bool BIOSocket::connect(std::string host, std::string port)
 {
-    auto host_port = host + ":" + port;
+    auto hostPort = host + ":" + port;
 
     if (isViaSSL)
     {
-        sslCtx = SSL_CTX_new(SSLv23_client_method());
+        sslCtx = SSL_CTX_new(TLS_client_method());
+        if (!sslCtx)
+        {
+            throwError("SSL_CTX_new() failed");
+            return false;
+        }
+
         socketBIO = BIO_new_ssl_connect(sslCtx);
         if (!socketBIO)
         {
-            auto error = ERR_reason_error_string(ERR_get_error());
-            if (error)
-            {
-                auto reason = "BIO_new_ssl_connect() error = " + std::string(error);
-                throwError(reason);
-            }
+            throwError("BIO_new_ssl_connect() failed");
             return false;
         }
 
         BIO_get_ssl(socketBIO, &ssl);
+        if (!ssl)
+        {
+            throwError("BIO_get_ssl() failed");
+            return false;
+        }
+
         SSL_set_mode(ssl, SSL_MODE_AUTO_RETRY);
-        BIO_set_conn_hostname(socketBIO, host_port.c_str());
+        SSL_set_tlsext_host_name(ssl, host.c_str());
+        BIO_set_conn_hostname(socketBIO, hostPort.c_str());
     }
     else
     {
-        socketBIO = BIO_new_connect(host_port.c_str());
+        socketBIO = BIO_new_connect(hostPort.c_str());
         if (!socketBIO)
         {
-            auto error = ERR_reason_error_string(ERR_get_error());
-            if (error)
-            {
-                auto reason = "BIO_new_connect() error = " + std::string(error);
-                throwError(reason);
-            }
+            throwError("BIO_new_connect() failed");
             return false;
         }
     }
@@ -108,20 +99,16 @@ bool BIOSocket::connect(std::string host, std::string port)
     if (BIO_do_connect(socketBIO) <= 0)
     {
         auto error = ERR_reason_error_string(ERR_get_error());
-        if (error)
-        {
-            auto reason = "BIO_do_connect() error = " + std::string(error);
-            throwError(reason);
-        }
+        throwError("BIO_do_connect() error: " + std::string(error ? error : "unknown"));
         return false;
     }
 
     return true;
 }
 
-ssize_t BIOSocket::send(void *buffer, size_t len)
+net::IoSize BIOSocket::send(const void *buffer, size_t len)
 {
-    if (!buffer || len <= 0)
+    if (!buffer || len == 0)
     {
         return 0;
     }
@@ -129,10 +116,9 @@ ssize_t BIOSocket::send(void *buffer, size_t len)
     if (!socketBIO)
     {
         throwError("socket bio is null");
-        return -1;
     }
 
-    return BIO_write(socketBIO, buffer, len);
+    return BIO_write(socketBIO, buffer, static_cast<int>(len));
 }
 
 std::vector<Util::byte> BIOSocket::receive(int recvBufSize)
@@ -140,45 +126,35 @@ std::vector<Util::byte> BIOSocket::receive(int recvBufSize)
     if (!socketBIO)
     {
         throwError("socket bio is null");
+    }
+
+    std::vector<Util::byte> buffer(static_cast<size_t>(std::max(recvBufSize, 1)));
+    auto bytes = BIO_read(socketBIO, buffer.data(), recvBufSize);
+    if (bytes <= 0)
+    {
         return {};
     }
 
-    Util::byte buffer[recvBufSize];
-    std::fill(buffer, buffer + recvBufSize, '\0');
-
-    auto bytes = BIO_read(socketBIO, buffer, recvBufSize);
-
-    return std::vector<Util::byte>(buffer, buffer + bytes);
+    buffer.resize(static_cast<size_t>(bytes));
+    return buffer;
 }
 
-bool BIOSocket::setSocketOpt(int item, int opt, const void *val, socklen_t len)
+bool BIOSocket::setSocketOpt(int item, int opt, const void *val, net::SockLen len)
 {
     int fd = 0;
-    int code = BIO_get_fd(socketBIO, &fd);
-
-    if (code < 0 || fd <= 0)
+    if (!socketBIO || BIO_get_fd(socketBIO, &fd) < 0 || fd <= 0)
     {
         return false;
     }
-
-    return setsockopt(fd, item, opt, val, len) == 0;
+    return ::setsockopt(fd, item, opt, static_cast<const char *>(val), len) == 0;
 }
 
 bool BIOSocket::setBlocking(bool block)
 {
-    auto fd = 0;
-    auto code = BIO_get_fd(socketBIO, &fd);
-
-    if (code < 0 || fd <= 0)
+    int fd = 0;
+    if (!socketBIO || BIO_get_fd(socketBIO, &fd) < 0 || fd <= 0)
     {
         return false;
     }
-
-    auto flag = fcntl(fd, F_GETFL);
-    if (flag == -1)
-    {
-        return false;
-    }
-
-    return fcntl(fd, F_SETFL, flag | O_NONBLOCK) != -1;
+    return net::setNonBlocking(fd, !block);
 }

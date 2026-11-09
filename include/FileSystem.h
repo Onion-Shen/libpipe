@@ -5,18 +5,18 @@
 #include <string>
 #include <vector>
 
-class FileSystem 
+class FileSystem
 {
-public:
+  public:
     FileSystem() = default;
     ~FileSystem() = default;
-public:
+
     static std::shared_ptr<FileSystem> system();
 
-    bool isDir(std::string path);
-    std::string getCWD();
-    std::shared_ptr<std::vector<std::string>> currentDirectoryFiles(std::string path);
-    std::vector<char> * readFile(std::string filePath);
+    bool isDir(const std::string &path) const;
+    std::string getCWD() const;
+    std::vector<std::string> currentDirectoryFiles(const std::string &path) const;
+    std::vector<char> readFile(const std::string &filePath) const;
 };
 
 #endif

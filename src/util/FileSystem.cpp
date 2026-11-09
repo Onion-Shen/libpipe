@@ -1,81 +1,81 @@
 #include "FileSystem.h"
-#include <mutex>
-#include <fstream>
-#include <dirent.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
-static std::shared_ptr<FileSystem> defaultSystem;
-static std::once_flag flag;
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <system_error>
+
+namespace
+{
+std::shared_ptr<FileSystem> defaultSystem;
+std::once_flag flag;
+} // namespace
 
 std::shared_ptr<FileSystem> FileSystem::system()
 {
-    std::call_once(flag, []() {
-        defaultSystem = std::make_shared<FileSystem>();
-    });
+    std::call_once(flag, []() { defaultSystem = std::make_shared<FileSystem>(); });
     return defaultSystem;
 }
 
-bool FileSystem::isDir(std::string path)
+bool FileSystem::isDir(const std::string &path) const
 {
-    struct stat buf;
-    return lstat(path.c_str(), &buf) < 0 ? false : S_ISDIR(buf.st_mode);
+    std::error_code error;
+    return std::filesystem::is_directory(path, error);
 }
 
-std::string FileSystem::getCWD()
+std::string FileSystem::getCWD() const
 {
-    auto c_str = getcwd(nullptr, 0);
-    if (!c_str)
-    {
-        return "";
-    }
-
-    auto current_work_directory_path = std::string(c_str);
-    delete c_str;
-    c_str = nullptr;
-
-    return current_work_directory_path;
+    std::error_code error;
+    auto path = std::filesystem::current_path(error);
+    return error ? std::string() : path.string();
 }
 
-std::shared_ptr<std::vector<std::string>> FileSystem::currentDirectoryFiles(std::string path)
+std::vector<std::string> FileSystem::currentDirectoryFiles(const std::string &path) const
 {
-    if (path.empty())
+    std::vector<std::string> files;
+
+    std::error_code error;
+    std::filesystem::directory_iterator iterator(path, error);
+    if (error)
     {
-        return nullptr;
+        return files;
     }
 
-    auto dp = opendir(path.c_str());
-    if (!dp)
+    for (const auto &entry : iterator)
     {
-        return nullptr;
+        auto name = entry.path().filename().string();
+        if (name != "." && name != "..")
+        {
+            files.push_back(std::move(name));
+        }
     }
-
-    auto files = std::make_shared<std::vector<std::string>>();
-    while (auto dir = readdir(dp))
-    {
-        files->push_back(dir->d_name);
-    }
-
-    closedir(dp);
 
     return files;
 }
 
-std::vector<char> *FileSystem::readFile(std::string filePath)
+std::vector<char> FileSystem::readFile(const std::string &filePath) const
 {
-    std::vector<char> *bytes = nullptr;
-    if (filePath.empty())
+    std::error_code error;
+    auto size = std::filesystem::file_size(filePath, error);
+    if (error)
     {
-        return bytes;
+        return {};
     }
 
-    auto filePtr = std::ifstream(filePath, std::ios::binary);
-    if (filePtr.is_open())
+    std::ifstream input(filePath, std::ios::binary);
+    if (!input)
     {
-        auto size = filePtr.seekg(0, std::ios::end).tellg();
-        bytes = new std::vector<char>(size, 0);
-        filePtr.seekg(0, std::ios::beg).read(&(bytes->at(0)), static_cast<std::streamsize>(size));
-        filePtr.close();
+        return {};
+    }
+
+    std::vector<char> bytes(static_cast<std::size_t>(size));
+    if (!bytes.empty())
+    {
+        input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        if (!input)
+        {
+            return {};
+        }
     }
 
     return bytes;

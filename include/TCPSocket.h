@@ -3,65 +3,35 @@
 
 #include "BasicSocket.h"
 #include "UtilDef.h"
+
+#include <cstdint>
 #include <memory>
 #include <vector>
-#include <cerrno>
 
 class TCPSocket : public BasicSocket
 {
   public:
-    TCPSocket(int domain, AddressFamily family) : BasicSocket(domain, SocketType::TCP, family)
+    explicit TCPSocket(AddressFamily family = AddressFamily::IPV4)
+        : BasicSocket(family == AddressFamily::IPV6 ? AF_INET6 : AF_INET, SocketType::TCP, family)
     {
-        if (sockfd() == -1)
-        {
-            throwError("invalid socket fd");
-        }
     }
 
-    TCPSocket(int sockfd, sockaddr_storage *addr, SocketType _socktype) : BasicSocket(sockfd, addr, _socktype) {}
+    TCPSocket(int domain, AddressFamily family) : BasicSocket(domain, SocketType::TCP, family) {}
+
+    TCPSocket(net::SocketHandle fd, const sockaddr_storage &addr) : BasicSocket(fd, addr, SocketType::TCP) {}
 
   public:
-    bool listen(int backlog = 10);
-
+    bool listen(int backlog = SOMAXCONN);
     bool connect(std::string address, int port);
 
-    ssize_t send(void *buffer, size_t len);
+    net::IoSize send(const void *buffer, size_t len);
+    bool sendAll(const void *buffer, size_t len);
 
+    net::IoSize receive(void *buffer, size_t len);
+    net::IoSize receive(std::vector<Util::byte> &ref);
     std::vector<Util::byte> receive();
-    ssize_t receive(std::vector<Util::byte> &ref);
 
     std::shared_ptr<TCPSocket> accept();
-
-    template <typename BufType>
-    ssize_t write(BufType buf, size_t size)
-    {
-        size_t written = 0;
-        size_t left = size;
-        while (left > 0)
-        {
-            ssize_t byte_size = send(&buf[written], left);
-            if (byte_size > 0)
-            {
-                auto convert_size = static_cast<size_t>(byte_size);
-                left -= convert_size;
-                written += convert_size;
-            }
-            else
-            {
-                if (written < 0 && errno == EINTR)
-                {
-                    //call write again
-                    written = 0;
-                }
-                else
-                {
-                    //error occur
-                    return -1;
-                }
-            }
-        }
-        return static_cast<ssize_t>(size);
-    }
 };
 
 #endif

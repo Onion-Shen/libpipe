@@ -1,173 +1,138 @@
 #include "SocketConfig.h"
-#include <cstring>
-#include <arpa/inet.h>
-#include <fcntl.h>
+
 #include "UtilDef.h"
 
-addrinfo * SocketConfig::getAddressInfo(std::string address, std::string port, AddressFamily family, SocketType socktype)
+#include <cstring>
+
+addrinfo *SocketConfig::getAddressInfo(const std::string &address, const std::string &port, AddressFamily family,
+                                       SocketType socktype)
 {
-    addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-
-    auto _family = SocketConfig::addressFamilyRawValue(family);
-    if (_family == -1)
+    addrinfo hints{};
+    hints.ai_family = addressFamilyRawValue(family);
+    if (hints.ai_family == -1)
     {
-        throwError("error family value");
-        return nullptr;
+        throwError("invalid address family");
     }
-    hints.ai_family = _family;
 
-    auto _socktype = SocketConfig::socketTypeRawValue(socktype);
-    if (_socktype == -1)
+    hints.ai_socktype = socketTypeRawValue(socktype);
+    if (hints.ai_socktype == -1)
     {
-        throwError("error socket type");
-        return nullptr;
+        throwError("invalid socket type");
     }
-    hints.ai_socktype = _socktype;
 
     const char *addr = nullptr;
     if (address.empty())
     {
-        hints.ai_flags = AI_PASSIVE; //127.0.0.1
+        hints.ai_flags = AI_PASSIVE;
     }
     else
     {
         addr = address.c_str();
     }
 
-    addrinfo *allAddrinfo = nullptr;
-
-    /**
-     *  DNS or server name query
-     *  @param1 ip or domain name
-     *  @param2 serve name or port name
-     *  @param3 addr info that you customized
-     *  @param4 liked list returns
-     */
-    auto res = getaddrinfo(addr, port.c_str(), &hints, &allAddrinfo);
-    if (res != 0)
+    addrinfo *allAddressInfo = nullptr;
+    auto result = ::getaddrinfo(addr, port.c_str(), &hints, &allAddressInfo);
+    if (result != 0)
     {
-        throwError("getaddrinfo error : " + std::string(gai_strerror(res)));
+        throwError("getaddrinfo error: " + std::string(gai_strerror(result)));
+        return nullptr;
     }
 
-    return allAddrinfo;
+    return allAddressInfo;
 }
 
-std::string SocketConfig::netAddressToHostAddress(sockaddr addr)
+std::string SocketConfig::netAddressToHostAddress(const sockaddr &addr)
 {
     if (addr.sa_family == AF_INET)
     {
-        //ipv4
-        char src[INET_ADDRSTRLEN];
-        inet_ntop(addr.sa_family, &(((sockaddr_in *)&addr)->sin_addr), src, sizeof(src));
-        return std::string(src);
+        char src[INET_ADDRSTRLEN]{};
+        const auto *ipv4 = reinterpret_cast<const sockaddr_in *>(&addr);
+        if (::inet_ntop(AF_INET, &ipv4->sin_addr, src, sizeof(src)))
+        {
+            return std::string(src);
+        }
     }
     else if (addr.sa_family == AF_INET6)
     {
-        //ipv6
-        char src[INET6_ADDRSTRLEN];
-        inet_ntop(addr.sa_family, &(((sockaddr_in6 *)&addr)->sin6_addr), src, sizeof(src));
-        return std::string(src);
+        char src[INET6_ADDRSTRLEN]{};
+        const auto *ipv6 = reinterpret_cast<const sockaddr_in6 *>(&addr);
+        if (::inet_ntop(AF_INET6, &ipv6->sin6_addr, src, sizeof(src)))
+        {
+            return std::string(src);
+        }
     }
     return std::string();
 }
 
 std::string SocketConfig::byteOrder()
 {
-    union {
-        short value;
-        char bytes[sizeof(short)];
-    } buf;
+    const uint16_t value = 0x0102;
+    unsigned char bytes[sizeof(value)]{};
+    std::memcpy(bytes, &value, sizeof(value));
 
-    buf.value = 0x0102;
-
-    if (buf.bytes[0] == 1 && buf.bytes[1] == 2)
+    if (bytes[0] == 1 && bytes[1] == 2)
     {
         return "big endian";
     }
-    else if (buf.bytes[0] == 2 && buf.bytes[1] == 1)
+    if (bytes[0] == 2 && bytes[1] == 1)
     {
         return "little endian";
     }
-
     return "unknown";
 }
 
 bool SocketConfig::isIPV4Address(const std::string &address)
 {
-    sockaddr_in sa;
-    return inet_pton(AF_INET, address.c_str(), &sa.sin_addr) == 1;
+    sockaddr_in sa{};
+    return ::inet_pton(AF_INET, address.c_str(), &sa.sin_addr) == 1;
 }
 
 bool SocketConfig::isIPV6Address(const std::string &address)
 {
-    sockaddr_in6 sa;
-    return inet_pton(AF_INET6, address.c_str(), &sa.sin6_addr) == 1;
+    sockaddr_in6 sa{};
+    return ::inet_pton(AF_INET6, address.c_str(), &sa.sin6_addr) == 1;
 }
 
-//-1 is error
-int SocketConfig::socketTypeRawValue(SocketType &type)
+int SocketConfig::socketTypeRawValue(const SocketType &type)
 {
-    auto res = -1;
-
     switch (type)
     {
     case SocketType::TCP:
-        res = SOCK_STREAM;
-        break;
+        return SOCK_STREAM;
     case SocketType::UDP:
-        res = SOCK_DGRAM;
-        break;
-    default:
-        break;
+        return SOCK_DGRAM;
     }
-
-    return res;
+    return -1;
 }
 
-//-1 is error
-int SocketConfig::addressFamilyRawValue(AddressFamily &family)
+int SocketConfig::addressFamilyRawValue(const AddressFamily &family)
 {
-    auto res = -1;
-
     switch (family)
     {
     case AddressFamily::Default:
-        res = AF_UNSPEC;
-        break;
+        return AF_UNSPEC;
     case AddressFamily::IPV4:
-        res = AF_INET;
-        break;
+        return AF_INET;
     case AddressFamily::IPV6:
-        res = AF_INET6;
-        break;
-    default:
-        break;
+        return AF_INET6;
     }
-
-    return res;
+    return -1;
 }
 
-socklen_t SocketConfig::addressLen(sockaddr_storage &addr)
+net::SockLen SocketConfig::addressLen(const sockaddr_storage &addr)
 {
     if (addr.ss_family == AF_INET)
     {
-        return sizeof(sockaddr_in);
+        return static_cast<net::SockLen>(sizeof(sockaddr_in));
     }
-    else if (addr.ss_family == AF_INET6)
+    if (addr.ss_family == AF_INET6)
     {
-        return sizeof(sockaddr_in6);
+        return static_cast<net::SockLen>(sizeof(sockaddr_in6));
     }
     return 0;
 }
 
-bool SocketConfig::setNonBlocking(int sockfd)
+bool SocketConfig::setNonBlocking(net::SocketHandle fd)
 {
-    auto flag = fcntl(sockfd, F_GETFL);
-    if (flag == -1)
-    {
-        return false;
-    }
-
-    return fcntl(sockfd, F_SETFL, flag | O_NONBLOCK) != -1;
+    return net::setNonBlocking(fd, true);
 }

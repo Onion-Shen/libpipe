@@ -1,69 +1,94 @@
 #ifndef JS_OBJECT_H
 #define JS_OBJECT_H
 
-#include <string>
+#include "JSONToken.h"
+
+#include <cstdint>
 #include <map>
+#include <memory>
 #include <ostream>
-#include "JSONLexer.h"
+#include <string>
+#include <string_view>
+#include <vector>
 
 class JSObject
 {
-public:
-    JSObject();
-    virtual ~JSObject() {}
-    virtual std::string toString();
-public:
+  public:
+    explicit JSObject(TokenType type = TokenType::Null);
+    virtual ~JSObject() = default;
+
+    virtual std::string toString() const;
     TokenType objectType;
 };
 
-std::ostream & operator << (std::ostream &os,JSObject *obj);
-
-std::ostream & operator << (std::ostream &os,JSObject &obj);
-
 class JSNumber : public JSObject
 {
-public:
-    JSNumber(std::string _str,TokenType _type);
-    
-    std::string toString() override;
-    union 
+  public:
+    JSNumber(std::string_view text, TokenType type);
+    explicit JSNumber(std::int64_t value);
+    explicit JSNumber(double value);
+    explicit JSNumber(bool value);
+
+    std::int64_t integerValue() const;
+    double floatValue() const;
+    bool booleanValue() const;
+
+    std::string toString() const override;
+
+  private:
+    union
     {
-        long intVal;
+        std::int64_t intVal;
         double floatVal;
-    } numberVal;
+    } numberVal{};
 };
 
 class JSString : public JSObject
 {
-public:
-    JSString(std::string _str);
-    ~JSString() override;
-    
-    std::string toString() override;
-    std::string *strRef;
+  public:
+    explicit JSString(std::string value);
+
+    const std::string &value() const noexcept { return value_; }
+    std::string toString() const override;
+
+    /// Escapes a string for JSON output, including the surrounding quotes.
+    static std::string escape(std::string_view value);
+
+  private:
+    std::string value_;
 };
 
 class JSArray : public JSObject
 {
-public:
+  public:
     JSArray();
-    ~JSArray() override;
-    
-    void addObject(std::shared_ptr<JSObject> obj);
-    std::string toString() override;
-    bool empty();
-    std::vector<std::shared_ptr<JSObject>> *arrayRef;
+
+    void addObject(std::shared_ptr<JSObject> object);
+    const std::vector<std::shared_ptr<JSObject>> &objects() const noexcept { return objects_; }
+    bool empty() const noexcept { return objects_.empty(); }
+
+    std::string toString() const override;
+
+  private:
+    std::vector<std::shared_ptr<JSObject>> objects_;
 };
 
 class JSMap : public JSObject
 {
-public:
+  public:
     JSMap();
-    ~JSMap() override;
-    
-    std::string toString() override;
-    void setObjectAndKey(std::string key,std::shared_ptr<JSObject> value);
-    std::map<std::string,std::shared_ptr<JSObject>> *mapRef;
+
+    void setObjectAndKey(std::string key, std::shared_ptr<JSObject> value);
+    std::shared_ptr<JSObject> objectForKey(std::string_view key) const;
+    const std::map<std::string, std::shared_ptr<JSObject>> &entries() const noexcept { return entries_; }
+
+    std::string toString() const override;
+
+  private:
+    std::map<std::string, std::shared_ptr<JSObject>> entries_;
 };
+
+std::ostream &operator<<(std::ostream &os, const JSObject &object);
+std::ostream &operator<<(std::ostream &os, const JSObject *object);
 
 #endif

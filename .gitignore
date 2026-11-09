@@ -1,0 +1,15 @@
+build/
+lib/
+cmake-build-*/
+.vscode/browse.vc.db
+.vscode/browse.vc.db-*
+.vscode/browse.vc.db.lock
+.DS_Store
+*.o
+*.a
+*.dylib
+*.so
+*.dll
+*.exe
+compile_commands.json
+CMakeUserPresets.json

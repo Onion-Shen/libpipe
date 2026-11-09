@@ -1,150 +1,121 @@
 #ifndef STRINGS_H
 #define STRINGS_H
 
-#include <string>
-#include <vector>
 #include <cctype>
-#include <algorithm>
-#include <cstring>
+#include <string>
+#include <string_view>
+#include <vector>
 
 class Strings
 {
   public:
-    template <typename CharType>
-    static std::vector<std::basic_string<CharType>> split(const std::basic_string<CharType> src, const std::basic_string<CharType> token)
+    static std::vector<std::string> split(std::string_view source, std::string_view delimiter)
     {
-        using StrType = std::basic_string<CharType>;
-        auto srcSize = src.size();
-        auto tokenSize = token.size();
-        auto result = std::vector<StrType>();
+        std::vector<std::string> result;
 
-        if (srcSize == 0 || tokenSize == 0)
+        if (source.empty())
         {
             return result;
         }
 
-        for (auto i = 0; i < srcSize; ++i)
+        if (delimiter.empty())
         {
-            auto tokenIndex = src.find(token, i);
-            if (tokenIndex == StrType::npos)
+            result.emplace_back(source);
+            return result;
+        }
+
+        std::size_t start = 0;
+        while (start <= source.size())
+        {
+            auto end = source.find(delimiter, start);
+            if (end == std::string_view::npos)
             {
-                if (i < srcSize)
-                {
-                    auto subStr = src.substr(i);
-                    result.push_back(std::move(subStr));
-                }
+                result.emplace_back(source.substr(start));
                 break;
             }
-            else if (tokenIndex < srcSize)
+
+            result.emplace_back(source.substr(start, end - start));
+            start = end + delimiter.size();
+        }
+
+        return result;
+    }
+
+    static std::string join(const std::vector<std::string> &parts, std::string_view delimiter)
+    {
+        std::string result;
+        for (std::size_t index = 0; index < parts.size(); ++index)
+        {
+            if (index != 0)
             {
-                auto subStr = src.substr(i, tokenIndex - i);
-                result.push_back(std::move(subStr));
-
-                i = tokenIndex - 1 + tokenSize;
+                result += delimiter;
             }
+            result += parts[index];
         }
-
         return result;
     }
 
-    template <typename CharType, typename IterType>
-    static std::basic_string<CharType> join(IterType begin, IterType end, const std::basic_string<CharType> token)
+    static std::string join(const std::vector<std::string_view> &parts, std::string_view delimiter)
     {
-        if (begin == end)
+        std::string result;
+        for (std::size_t index = 0; index < parts.size(); ++index)
         {
-            return std::basic_string<CharType>();
+            if (index != 0)
+            {
+                result += delimiter;
+            }
+            result += parts[index];
         }
-
-        auto result = std::basic_string<CharType>();
-        auto pos = end - 1;
-        while (begin != pos)
-        {
-            result += *begin + token;
-            ++begin;
-        }
-
-        return result + *pos;
-    }
-
-    template <typename StrType>
-    static StrType join(const std::vector<StrType> srcArr, const StrType token)
-    {
-        return join(std::begin(srcArr), std::end(srcArr), token);
-    }
-
-    template <typename CharType>
-    static std::basic_string<CharType> toLowerCase(const std::basic_string<CharType> str)
-    {
-        auto result = std::basic_string<CharType>(str.size(), ' ');
-        std::transform(std::begin(str), std::end(str), std::begin(result), tolower);
         return result;
     }
 
-    template <typename CharType>
-    static std::basic_string<CharType> toUpperCase(const std::basic_string<CharType> str)
+    static std::string toLowerCase(std::string_view text)
     {
-        auto result = std::basic_string<CharType>(str.size(), ' ');
-        std::transform(std::begin(str), std::end(str), std::begin(result), toupper);
+        std::string result(text);
+        for (auto &ch : result)
+        {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
         return result;
     }
 
-    template <typename StrType>
-    static bool isPrefix(const StrType str, const StrType prefix)
+    static std::string toUpperCase(std::string_view text)
     {
-        auto strSize = str.size();
-        auto prefixSize = prefix.size();
-        if (strSize == 0 || strSize < prefixSize)
+        std::string result(text);
+        for (auto &ch : result)
         {
-            return false;
+            ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
         }
-        else if (prefixSize == 0)
-        {
-            return true;
-        }
-
-        return strncmp(str.c_str(), prefix.c_str(), prefixSize) == 0;
+        return result;
     }
 
-    template <typename StrType>
-    static bool isSuffix(const StrType str, const StrType suffix)
+    static bool isPrefix(std::string_view text, std::string_view prefix)
     {
-        auto strSize = str.size();
-        auto suffixSize = suffix.size();
-        if (strSize == 0 || strSize < suffixSize)
-        {
-            return false;
-        }
-        else if (suffixSize == 0)
-        {
-            return true;
-        }
-
-        auto substr = &(str.c_str()[strSize - suffixSize]);
-        return strncmp(substr, suffix.c_str(), suffixSize) == 0;
+        return text.size() >= prefix.size() && text.compare(0, prefix.size(), prefix) == 0;
     }
 
-    template <typename CharType>
-    static std::basic_string<CharType> trimLeft(const std::basic_string<CharType> src, const CharType ch = CharType(' '))
+    static bool isSuffix(std::string_view text, std::string_view suffix)
     {
-        auto iter = std::begin(src);
-        auto end = std::end(src);
-        while (iter != end && *iter == ch)
-        {
-            ++iter;
-        }
-        return std::basic_string<CharType>(iter, end);
+        return text.size() >= suffix.size() &&
+               text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
     }
 
-    template <typename CharType>
-    static std::basic_string<CharType> trimRight(const std::basic_string<CharType> src, const CharType ch = CharType(' '))
+    static std::string trimLeft(std::string_view text, char ch = ' ')
     {
-        auto riter = std::rbegin(src);
-        auto rend = std::rend(src);
-        while (riter != rend && *riter == ch)
+        while (!text.empty() && text.front() == ch)
         {
-            ++riter;
+            text.remove_prefix(1);
         }
-        return std::basic_string<CharType>(std::begin(src), riter.base());
+        return std::string(text);
+    }
+
+    static std::string trimRight(std::string_view text, char ch = ' ')
+    {
+        while (!text.empty() && text.back() == ch)
+        {
+            text.remove_suffix(1);
+        }
+        return std::string(text);
     }
 };
 

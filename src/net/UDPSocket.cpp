@@ -1,47 +1,47 @@
 #include "UDPSocket.h"
+
+#include <algorithm>
+#include <climits>
 #include <cstring>
-#include <cerrno>
-#include <vector>
 
 UDPSocket::RecvObjType UDPSocket::recvFrom()
 {
-    sockaddr_storage client;
-    bzero(&client, 0);
+    sockaddr_storage client{};
+    std::vector<Util::byte> buffer(static_cast<size_t>(std::max<long>(recvBuffSize, 1)));
 
-    Util::byte buffer[recvBuffSize];
+    auto *addr = reinterpret_cast<sockaddr *>(&client);
+    net::SockLen addrLen = sizeof(client);
 
-    auto naddr = reinterpret_cast<sockaddr *>(&client);
-    socklen_t naddrlen = sizeof(sockaddr_storage);
-
-    auto recvBytes = ::recvfrom(sockfd(), buffer, recvBuffSize, 0, naddr, &naddrlen);
-    if (recvBytes < 0)
+    auto bytes = ::recvfrom(socketfd, reinterpret_cast<char *>(buffer.data()), static_cast<int>(buffer.size()), 0, addr,
+                            &addrLen);
+    if (bytes < 0)
     {
-        throwError("recvfrom error " + std::string(gai_strerror(errno)));
+        throwError("recvfrom error: " + net::errorString(net::lastError()));
     }
 
-    auto bytes = std::vector<Util::byte>(buffer, buffer + recvBytes);
-    return std::make_tuple(bytes, client);
+    buffer.resize(static_cast<size_t>(bytes));
+    return std::make_tuple(std::move(buffer), client);
 }
 
-ssize_t UDPSocket::sendto(void *buffer, size_t len, sockaddr_storage &addr)
+net::IoSize UDPSocket::sendto(const void *buffer, size_t len, const sockaddr_storage &addr)
 {
     if (!buffer || len == 0)
     {
         return 0;
     }
 
-    auto target = reinterpret_cast<sockaddr *>(&addr);
-    auto naddrlen = SocketConfig::addressLen(addr);
-    if (naddrlen == 0)
+    auto addrLen = SocketConfig::addressLen(addr);
+    if (addrLen == 0)
     {
-        throwError("address len is 0");
+        throwError("invalid destination address");
     }
 
-    auto sendedBytes = ::sendto(sockfd(), buffer, len, 0, target, naddrlen);
-    if (sendedBytes < 0)
+    auto chunk = static_cast<int>(std::min<size_t>(len, static_cast<size_t>(INT_MAX)));
+    auto sent = ::sendto(socketfd, static_cast<const char *>(buffer), chunk, 0,
+                         reinterpret_cast<const sockaddr *>(&addr), addrLen);
+    if (sent < 0)
     {
-        throwError("sendto error " + std::string(gai_strerror(errno)));
+        throwError("sendto error: " + net::errorString(net::lastError()));
     }
-
-    return sendedBytes;
+    return sent;
 }

@@ -1,337 +1,209 @@
 #include "XMLLexer.h"
-#include <cctype>
-#include "Strings.h"
 
-XMLLex::XMLLex(std::string filePath)
+#include <stdexcept>
+#include <string_view>
+#include <utility>
+
+namespace
 {
-    state = TokType::Init;
-    lastTokType = TokType::Init;
-    localCache = std::string();
-    reader = std::make_shared<LexerReader>(filePath);
+bool isSpace(char ch)
+{
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
 }
 
-XMLLex::XMLLex(std::list<Util::byte> bData)
+std::string_view trimView(std::string_view text)
 {
-    state = TokType::Init;
-    lastTokType = TokType::Init;
-    localCache = std::string();
-    reader = std::make_shared<LexerReader>(bData);
-}
-
-std::tuple<Util::byte,bool> XMLLex::getNextChar()
-{
-    if (reader)
+    while (!text.empty() && isSpace(text.front()))
     {
-        return reader->get();
+        text.remove_prefix(1);
     }
-    return std::make_tuple(EOF,false);
+    while (!text.empty() && isSpace(text.back()))
+    {
+        text.remove_suffix(1);
+    }
+    return text;
 }
 
-XMLTok * XMLLex::getNextTok()
+std::size_t findMarkupEnd(std::string_view text, std::size_t start, bool trackBrackets)
 {
-    XMLTok *tok = nullptr;
-    localCache.clear();
-    
-    while (1)
+    char quote = 0;
+    int depth = 0;
+
+    for (std::size_t index = start; index < text.size(); ++index)
     {
-        auto result = getNextChar();
-        auto ch = std::get<0>(result);
-        if (!std::get<1>(result))
+        auto ch = text[index];
+
+        if (quote != 0)
         {
-            break;
-        }
-        
-        switch (state)
-        {
-            case TokType::Init:
-                initState(ch);
-                break;
-            case TokType::TagStart:
-                tagStartState(ch);
-                break;
-            case TokType::Comment:
-                tok = commentState(ch);
-                break;
-            case TokType::FileAttribute:
-                tok = fileAttributeState(ch);
-                break;
-            case TokType::TagDeclare:
-                tok = tagDeclareState(ch);
-                break;
-            case TokType::TagEnd:
-                tok = tagEndState(ch);
-                break;
-            case TokType::Content:
-                tok = contentState(ch);
-                break;
-            case TokType::DocType:
-                tok = docTypeState(ch);
-                break;
-            case TokType::CData:
-                tok = CDataState(ch);
-                break;
-            default:
-                break;
-        }
-        
-        if (tok)
-        {
-            lastTokType = tok->type;
-            break;
-        }
-    }
-    
-    return tok;
-}
-
-XMLTok * XMLLex::docTypeState(int16_t ch)
-{
-    XMLTok *tok = nullptr;
-    
-    if (ch == '>')
-    {
-        tok = new XMLTok(localCache,TokType::DocType);
-        state = TokType::Init;
-    }
-    else
-    {
-        localCache += ch;
-    }
-    
-    return tok;
-}
-
-void XMLLex::initState(int16_t ch)
-{
-    if (ch == '<')
-    {
-        state = TokType::TagStart;
-    }
-    else if (lastTokType == TokType::TagDeclare)
-    {
-        if (ch > 32)
-        {
-            localCache.clear();
-            state = TokType::Content;
-            localCache += ch;
-        }
-    }
-}
-
-void XMLLex::tagStartState(int16_t ch)
-{
-    if (ch == '!' && localCache.empty())
-    {
-        localCache += ch;
-    }
-    else if (localCache[0] == '!')
-    {
-        if (ch == '-')
-        {
-            localCache += ch;
-            if (localCache.size() == 3)
+            if (ch == quote)
             {
-                if (localCache == "!--")
-                {
-                    localCache.clear();
-                    state = TokType::Comment;
-                }
-                else
-                {
-                    throwError("error on comment");
-                }
+                quote = 0;
             }
+            continue;
         }
-        else
+
+        if (ch == '"' || ch == '\'')
         {
-            localCache += ch;
-            if (localCache.size() == 8)
-            {
-                if (localCache == "!DOCTYPE" || localCache == "!doctype")
-                {
-                    state = TokType::DocType;
-                    localCache.clear();
-                }
-                else if (localCache == "![CDATA[")
-                {
-                    state = TokType::CData;
-                    localCache.clear();
-                }
-                else
-                {
-                    throwError("xml doctype error");
-                }
-            }
+            quote = ch;
+        }
+        else if (trackBrackets && ch == '[')
+        {
+            ++depth;
+        }
+        else if (trackBrackets && ch == ']' && depth > 0)
+        {
+            --depth;
+        }
+        else if (ch == '>' && depth == 0)
+        {
+            return index;
         }
     }
-    else if (ch == '?')
+
+    return std::string_view::npos;
+}
+} // namespace
+
+XMLLex::XMLLex(std::string filePath) : reader_(std::move(filePath))
+{
+}
+
+XMLLex::XMLLex(std::vector<Util::byte> binaryData) : reader_(std::move(binaryData))
+{
+}
+
+XMLTok *XMLLex::getNextTok()
+{
+    while (true)
     {
-        localCache.clear();
-        state = TokType::FileAttribute;
-    }
-    else if (ch == '/')
-    {
-        localCache.clear();
-        state = TokType::TagEnd;
-    }
-    else
-    {
-        localCache.clear();
-        localCache += ch;
-        state = TokType::TagDeclare;
+        auto token = nextToken();
+        if (token)
+        {
+            return token;
+        }
+        if (reader_.eof())
+        {
+            return nullptr;
+        }
     }
 }
 
-XMLTok * XMLLex::CDataState(int16_t ch)
+XMLTok *XMLLex::nextToken()
 {
-    XMLTok *tok = nullptr;
-    
-    if (ch == '>' && localCache.size() > 3)
+    auto rest = reader_.remaining();
+    if (rest.empty())
     {
-        auto idx = localCache.rfind("]]");
-        if (idx == localCache.size() - 2)
-        {
-            tok = new XMLTok(localCache.substr(0,idx),TokType::CData);
-            state = TokType::Init;
-        }
+        return nullptr;
     }
-    else
+
+    if (rest.front() == '<')
     {
-        localCache += ch;
+        return lexMarkup();
     }
-    
-    return tok;
+
+    auto end = rest.find('<');
+    if (end == std::string_view::npos)
+    {
+        end = rest.size();
+    }
+
+    auto text = trimView(rest.substr(0, end));
+    reader_.consume(end);
+
+    if (text.empty())
+    {
+        return nullptr;
+    }
+
+    return new XMLTok(std::string(text), TokType::Content);
 }
 
-XMLTok * XMLLex::commentState(int16_t ch)
+XMLTok *XMLLex::lexMarkup()
 {
-    XMLTok *tok = nullptr;
-    
-    localCache += ch;
-    
-    if (ch == '>' && localCache.size() >= 3)
-    {
-        auto buf = std::string();
-        
-        for (auto i = localCache.size() - 1;i > 0;--i)
-        {
-            char ite = localCache[i];
-            
-            if (!(ite == '-' || ite == '>' || isspace(ite)))
-            {
-                break;
-            }
-            
-            if (!isspace(ite))
-            {
-                buf += ite;
-                if (buf == ">--")
-                {
-                    auto content = localCache.substr(0,i);
-                    tok = new XMLTok(content,TokType::Comment);
-                    state = TokType::Init;
-                    break;
-                }
-            }
-        }
-    }
-    
-    return tok;
-}
+    auto rest = reader_.remaining();
 
-XMLTok * XMLLex::fileAttributeState(int16_t ch)
-{
-    XMLTok *tok = nullptr;
-    
-    localCache += ch;
-    
-    if (ch == '>' && localCache.size() >= 2)
+    if (rest.starts_with("<!--"))
     {
-        for (auto i = localCache.size() - 2;i > 0;--i)
+        auto end = rest.find("-->", 4);
+        if (end == std::string_view::npos)
         {
-            if (localCache[i] == '?')
-            {
-                auto content = localCache.substr(4,i - 4);
-                tok = new XMLTok(content,TokType::FileAttribute);
-                state = TokType::Init;
-                break;
-            }
+            throw std::runtime_error("unterminated XML comment");
         }
-    }
-    
-    return tok;
-}
 
-XMLTok * XMLLex::tagDeclareState(int16_t ch)
-{
-    XMLTok *tok = nullptr;
-    
-    if (ch == '>')
-    {
-        auto i = localCache.rfind('/');
-        
-        if (i != std::string::npos)
-        {
-            for (auto j = i + 1;j < localCache.size();++j)
-            {
-                if (!isspace(localCache[j]))
-                {
-                    i = std::string::npos;
-                    break;
-                }
-            }
-        }
-        
-        if (i == std::string::npos)
-        {
-            tok = new XMLTok(localCache,TokType::TagDeclare);
-        }
-        else
-        {
-            tok = new XMLTok(localCache.substr(0,i),TokType::TagDeclare);
-            tok->isSelfClose = true;
-        }
-        state = TokType::Init;
+        auto content = std::string(rest.substr(4, end - 4));
+        reader_.consume(end + 3);
+        return new XMLTok(std::move(content), TokType::Comment);
     }
-    else
-    {
-        localCache += ch;
-    }
-    
-    return tok;
-}
 
-XMLTok * XMLLex::tagEndState(int16_t ch)
-{
-    XMLTok *tok = nullptr;
-    
-    if (ch == '>')
+    if (rest.starts_with("<![CDATA["))
     {
-        tok = new XMLTok(localCache,TokType::TagEnd);
-        state = TokType::Init;
-    }
-    else
-    {
-        localCache += ch;
-    }
-    
-    return tok;
-}
+        auto end = rest.find("]]>", 9);
+        if (end == std::string_view::npos)
+        {
+            throw std::runtime_error("unterminated CDATA section");
+        }
 
-XMLTok * XMLLex::contentState(int16_t ch)
-{
-    XMLTok *tok = nullptr;
-    
-    if (ch == '<')
-    {
-        localCache = Strings::trimRight(localCache, ' ');
-        tok = new XMLTok(localCache,TokType::Content);
-        state = TokType::TagStart;
+        auto content = std::string(rest.substr(9, end - 9));
+        reader_.consume(end + 3);
+        return new XMLTok(std::move(content), TokType::CData);
     }
-    else if (ch >= 32)
+
+    if (rest.starts_with("<!"))
     {
-        localCache += ch;
+        auto end = findMarkupEnd(rest, 2, true);
+        if (end == std::string_view::npos)
+        {
+            throw std::runtime_error("unterminated XML declaration");
+        }
+
+        auto content = std::string(trimView(rest.substr(2, end - 2)));
+        reader_.consume(end + 1);
+        return new XMLTok(std::move(content), TokType::DocType);
     }
-    
-    return tok;
+
+    if (rest.starts_with("<?"))
+    {
+        auto end = rest.find("?>", 2);
+        if (end == std::string_view::npos)
+        {
+            throw std::runtime_error("unterminated processing instruction");
+        }
+
+        auto content = std::string(trimView(rest.substr(2, end - 2)));
+        reader_.consume(end + 2);
+        return new XMLTok(std::move(content), TokType::FileAttribute);
+    }
+
+    if (rest.starts_with("</"))
+    {
+        auto end = rest.find('>', 2);
+        if (end == std::string_view::npos)
+        {
+            throw std::runtime_error("unterminated end tag");
+        }
+
+        auto content = std::string(trimView(rest.substr(2, end - 2)));
+        reader_.consume(end + 1);
+        return new XMLTok(std::move(content), TokType::TagEnd);
+    }
+
+    auto end = findMarkupEnd(rest, 1, false);
+    if (end == std::string_view::npos)
+    {
+        throw std::runtime_error("unterminated tag");
+    }
+
+    auto content = trimView(rest.substr(1, end - 1));
+    bool selfClose = false;
+    if (!content.empty() && content.back() == '/')
+    {
+        selfClose = true;
+        content = trimView(content.substr(0, content.size() - 1));
+    }
+
+    reader_.consume(end + 1);
+
+    auto token = new XMLTok(std::string(content), TokType::TagDeclare);
+    token->isSelfClose = selfClose;
+    return token;
 }

@@ -2,30 +2,32 @@
 #define LEXER_READER_H
 
 #include "UtilDef.h"
+
+#include <cstddef>
 #include <string>
-#include <fstream>
-#include <tuple>
-#include <list>
+#include <string_view>
+#include <vector>
 
-enum class InputType : int
-{
-    File = 0,
-    BinaryData
-};
-
+/**
+ * Buffered byte source shared by the JSON and XML lexers.
+ *
+ * The whole input is loaded up front, which keeps the lexers simple and
+ * avoids per-character stream overhead.
+ */
 class LexerReader
 {
-private:
-    InputType inputType;
-    std::ifstream *stream;
-    std::list<Util::byte> *bData;
-public:
-    LexerReader(std::string filePath);
-    LexerReader(std::list<Util::byte> bData);
-    
-    ~LexerReader();
-public:
-    std::tuple<Util::byte,bool> get();
+  public:
+    explicit LexerReader(std::string filePath);
+    explicit LexerReader(std::vector<Util::byte> binaryData);
+
+    std::string_view remaining() const noexcept { return std::string_view(data_).substr(offset_); }
+    void consume(std::size_t count) noexcept;
+    bool eof() const noexcept { return offset_ >= data_.size(); }
+    std::size_t size() const noexcept { return data_.size(); }
+
+  private:
+    std::string data_;
+    std::size_t offset_ = 0;
 };
 
 #endif

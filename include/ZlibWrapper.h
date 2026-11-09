@@ -2,34 +2,33 @@
 #define ZLIB_WRAPPER_H
 
 #include "UtilDef.h"
+
 #include <zlib.h>
+
+#include <cstddef>
 #include <vector>
 
-namespace Zlib 
+namespace Zlib
 {
-    extern std::vector<Util::byte> zlib_compress(Util::byte *bytes,size_t len);
+/// zlib (deflate) format.
+std::vector<Util::byte> zlib_compress(const void *bytes, size_t len);
+std::vector<Util::byte> zlib_uncompress(const void *bytes, size_t len, size_t maxOutput = 64ull * 1024 * 1024);
 
-    extern std::vector<Util::byte> zlib_uncompress(Util::byte *bytes,size_t len);
+/// gzip format.
+std::vector<Util::byte> gzip_compress(const void *bytes, size_t len);
+std::vector<Util::byte> gzip_decompress(const void *bytes, size_t len, size_t maxOutput = 64ull * 1024 * 1024);
 
-    /*
-     *  gzlib compress
-     *  @params data        原始数据
-     *  @params ndata       原始数据长度
-     *  @params zdata       压缩后的数据
-     *  @params nzdata      压缩后的数据长度
-     *  @return 0 == OK
-     */
-    extern int gzlib_compress(Bytef *data, uLong ndata,Bytef *zdata, uLong *nzdata);
+/**
+ * gzip compress into a caller-provided buffer.
+ * @return 0 on success, -1 on error.
+ */
+int gzlib_compress(Bytef *data, uLong ndata, Bytef *zdata, uLong *nzdata);
 
-    /*
-     *  gzlib uncompress
-     *  @params zdata       压缩后的数据
-     *  @params nzdata      压缩后的数据长度
-     *  @params data        原始数据
-     *  @params ndata       原始数据长度
-     *  @return 0 == OK
-     */
-    extern int gzlib_uncompress(Byte *zdata, uLong nzdata,Byte *data, uLong *ndata);
-};
+/**
+ * gzip uncompress into a caller-provided buffer.
+ * @return 0 on success, -1 on error.
+ */
+int gzlib_uncompress(Byte *zdata, uLong nzdata, Byte *data, uLong *ndata);
+} // namespace Zlib
 
 #endif

@@ -1,8 +1,8 @@
 #ifndef SOCKET_CONFIG_H
 #define SOCKET_CONFIG_H
 
-#include <netdb.h>
-#include <sys/socket.h>
+#include "net/Platform.h"
+
 #include <string>
 
 enum class SocketType : int
@@ -11,64 +11,72 @@ enum class SocketType : int
     UDP = SOCK_DGRAM
 };
 
-enum class AddressFamily : int 
+enum class AddressFamily : int
 {
     Default = AF_UNSPEC,
-    IPV4    = AF_INET,
-    IPV6    = AF_INET6
+    IPV4 = AF_INET,
+    IPV6 = AF_INET6
 };
 
-namespace SocketConfig 
+namespace SocketConfig
 {
-    /**
-     * DNS or server name query
-     * @param   address      ip or domain name
-     * @param   port         serve name or port name
-     * @param   family       address family 
-     * @param   socktype     socket type 
-     * @return  address info linked list
-    */
-    extern addrinfo * getAddressInfo(std::string address,std::string port,AddressFamily family,SocketType socktype);
+/**
+ * DNS or server name query.
+ * The returned linked list must be released with freeaddrinfo().
+ */
+addrinfo *getAddressInfo(const std::string &address, const std::string &port, AddressFamily family,
+                         SocketType socktype);
 
-    ///net address to host address
-    extern std::string netAddressToHostAddress(sockaddr addr);
+/// Network address to host address string.
+std::string netAddressToHostAddress(const sockaddr &addr);
 
-    ///machine byte order
-    extern std::string byteOrder();
+std::string byteOrder();
 
-    extern bool isIPV4Address(const std::string &address);
+bool isIPV4Address(const std::string &address);
+bool isIPV6Address(const std::string &address);
 
-    extern bool isIPV6Address(const std::string &address);
+// -1 is error
+int socketTypeRawValue(const SocketType &type);
 
-    //-1 is error
-    extern int socketTypeRawValue(SocketType &type);
+// -1 is error
+int addressFamilyRawValue(const AddressFamily &family);
 
-    //-1 is error
-    extern int addressFamilyRawValue(AddressFamily &family);
+net::SockLen addressLen(const sockaddr_storage &addr);
 
-    extern socklen_t addressLen(sockaddr_storage &addr);
+bool setNonBlocking(net::SocketHandle fd);
 
-    extern bool setNonBlocking(int sockfd);
-
-    template <typename SockPtrType,typename ByteType>
-    void sendAll(SockPtrType socket,ByteType bytes,size_t size)
+/// Best-effort blocking send of the whole buffer. Handles EINTR and short writes.
+template <typename SockPtrType>
+bool sendAll(SockPtrType socket, const void *bytes, size_t size)
+{
+    if (!socket || (!bytes && size > 0))
     {
-        if (!socket)
+        return false;
+    }
+
+    const auto *data = static_cast<const char *>(bytes);
+    size_t sendBytes = 0;
+    while (sendBytes < size)
+    {
+        auto _sendBytes = socket->send(data + sendBytes, size - sendBytes);
+        if (_sendBytes > 0)
         {
-            return;
+            sendBytes += static_cast<size_t>(_sendBytes);
+            continue;
         }
 
-        size_t sendBytes = 0;
-        while (sendBytes < size) 
+        if (_sendBytes < 0)
         {
-            auto _sendBytes = socket->send(&bytes[sendBytes],size - sendBytes);
-            if (_sendBytes == 0) 
+            auto errorCode = net::lastError();
+            if (net::isInterrupted(errorCode))
             {
-                break;
+                continue;
             }
-            sendBytes += _sendBytes;
         }
+        return false;
     }
-};
+    return true;
+}
+} // namespace SocketConfig
 
 #endif

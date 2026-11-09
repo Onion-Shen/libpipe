@@ -1,181 +1,228 @@
 #include "BasicSocket.h"
-#include <cerrno>
-#include <unistd.h>
-#include <arpa/inet.h>
-#include <fcntl.h>
+
 #include "UtilDef.h"
 
-BasicSocket::BasicSocket(int _domain, SocketType _socktype, AddressFamily _family)
-{
-    initParams();
+#include <algorithm>
+#include <cstring>
+#include <utility>
 
-    domain = _domain;
-    socktype = _socktype;
-    addressFamily = _family;
+#ifndef _WIN32
+#include <netinet/tcp.h>
+#endif
+
+namespace
+{
+AddressFamily familyFromDomain(int domain)
+{
+    if (domain == AF_INET6)
+    {
+        return AddressFamily::IPV6;
+    }
+    return AddressFamily::IPV4;
+}
+} // namespace
+
+BasicSocket::BasicSocket(int _domain, SocketType _socktype, AddressFamily _family)
+    : domain(_domain), socktype(_socktype), addressFamily(_family)
+{
+    net::startup();
 
     if (addressFamily == AddressFamily::Default)
     {
-        throwError("not implement");
+        addressFamily = familyFromDomain(domain);
     }
 
     if (!initSocketfd())
     {
-        throwError("socket() error " + std::string(gai_strerror(errno)));
+        throwError("socket() error: " + net::errorString(net::lastError()));
     }
+}
+
+BasicSocket::BasicSocket(net::SocketHandle fd, const sockaddr_storage &addr, SocketType _socktype)
+    : socktype(_socktype)
+{
+    net::startup();
+
+    if (!net::isValid(fd))
+    {
+        throwError("invalid socket fd");
+    }
+
+    socketfd = fd;
+    net::suppressSigpipe(socketfd);
+    address = addr;
+    hasAddressValue = true;
+    addressFamily = familyFromDomain(addr.ss_family);
+    domain = addr.ss_family;
 }
 
 BasicSocket::~BasicSocket()
 {
     close();
-
-    if (sockaddrinfo)
-    {
-        delete sockaddrinfo;
-        sockaddrinfo = nullptr;
-    }
 }
 
-BasicSocket::BasicSocket(int _socketfd, sockaddr_storage *addr, SocketType _socktype)
+BasicSocket::BasicSocket(BasicSocket &&other) noexcept
+    : domain(other.domain),
+      socktype(other.socktype),
+      addressFamily(other.addressFamily),
+      recvBuffSize(other.recvBuffSize),
+      socketfd(other.socketfd),
+      address(other.address),
+      hasAddressValue(other.hasAddressValue)
 {
-    initParams();
-
-    if (_socketfd == -1)
-    {
-        throwError("socket fd is -1");
-        return;
-    }
-
-    socketfd = _socketfd;
-
-    if (!addr)
-    {
-        throwError("address is nullptr");
-        return;
-    }
-
-    sockaddrinfo = addr;
-
-    if (addr->ss_family == AF_INET)
-    {
-        addressFamily = AddressFamily::IPV4;
-    }
-    else if (addr->ss_family == AF_INET6)
-    {
-        addressFamily = AddressFamily::IPV6;
-    }
-
-    socktype = _socktype;
+    other.socketfd = net::kInvalidSocket;
 }
 
-void BasicSocket::initParams()
+BasicSocket &BasicSocket::operator=(BasicSocket &&other) noexcept
 {
-    recvBuffSize = 256;
-    sockaddrinfo = nullptr;
-    socketfd = -1;
+    if (this != &other)
+    {
+        close();
 
-    domain = 0;
-    socktype = SocketType::TCP;
-    addressFamily = AddressFamily::IPV4;
+        domain = other.domain;
+        socktype = other.socktype;
+        addressFamily = other.addressFamily;
+        recvBuffSize = other.recvBuffSize;
+        socketfd = other.socketfd;
+        address = other.address;
+        hasAddressValue = other.hasAddressValue;
+
+        other.socketfd = net::kInvalidSocket;
+    }
+    return *this;
 }
 
 bool BasicSocket::initSocketfd()
 {
     auto type = SocketConfig::socketTypeRawValue(socktype);
-
-    auto _socketfd = socket(domain, type, 0);
-
-    if (_socketfd != -1)
+    auto fd = ::socket(domain, type, 0);
+    if (!net::isValid(fd))
     {
-        socketfd = _socketfd;
+        return false;
     }
 
-    return _socketfd != -1;
+    socketfd = fd;
+    net::suppressSigpipe(socketfd);
+    return true;
 }
 
 bool BasicSocket::close()
 {
-    if (socketfd == -1)
+    if (!net::isValid(socketfd))
     {
         return true;
     }
 
-    auto res = ::close(socketfd) == 0;
-    socketfd = -1;
-
-    return res;
+    net::closeSocket(socketfd);
+    socketfd = net::kInvalidSocket;
+    return true;
 }
 
-bool BasicSocket::bind(std::string address, int port)
+bool BasicSocket::bind(std::string addressValue, int port)
 {
-    if (socketfd == -1)
+    if (!net::isValid(socketfd))
     {
-        throwError("sock fd invalid");
+        throwError("invalid socket fd");
+    }
+
+    if (!hasAddressValue && !initSockaddr(std::move(addressValue), port))
+    {
         return false;
     }
 
-    if (!sockaddrinfo)
-    {
-        initSockaddr(address, port);
-    }
+    auto *addr = reinterpret_cast<const sockaddr *>(&address);
+    return bindAddress(addr, addressLength());
+}
 
-    if (!sockaddrinfo)
+bool BasicSocket::bindAddress(const sockaddr *addr, net::SockLen len)
+{
+    if (!net::isValid(socketfd) || !addr || len == 0)
     {
-        throwError("sock addr info is null");
+        return false;
+    }
+    return ::bind(socketfd, addr, len) == 0;
+}
+
+bool BasicSocket::initSockaddr(std::string addressValue, int port)
+{
+    addrinfo *addressList = nullptr;
+    try
+    {
+        addressList = SocketConfig::getAddressInfo(addressValue, std::to_string(port), addressFamily, socktype);
+    }
+    catch (const std::exception &)
+    {
         return false;
     }
 
-    auto len = SocketConfig::addressLen(*sockaddrinfo);
-    auto naddr = reinterpret_cast<sockaddr *>(sockaddrinfo);
+    bool found = false;
+    for (auto *item = addressList; item != nullptr; item = item->ai_next)
+    {
+        if (item->ai_addrlen > sizeof(sockaddr_storage))
+        {
+            continue;
+        }
 
-    return ::bind(socketfd, naddr, len) == 0;
+        std::memset(&address, 0, sizeof(address));
+        std::memcpy(&address, item->ai_addr, item->ai_addrlen);
+        hasAddressValue = true;
+        found = true;
+        break;
+    }
+
+    if (addressList)
+    {
+        freeaddrinfo(addressList);
+    }
+    return found;
 }
 
-void BasicSocket::initSockaddr(std::string &address, int &port)
-{
-    if (addressFamily == AddressFamily::IPV4)
-    {
-        auto addr = (sockaddr_in *)malloc(sizeof(sockaddr_in));
-
-        addr->sin_family = AF_INET;
-        addr->sin_port = htons(port);
-        inet_pton(AF_INET, address.empty() ? "127.0.0.1" : address.c_str(), &addr->sin_addr);
-
-        sockaddrinfo = reinterpret_cast<sockaddr_storage *>(addr);
-    }
-    else if (addressFamily == AddressFamily::IPV6)
-    {
-        auto addr = (sockaddr_in6 *)malloc(sizeof(sockaddr_in6));
-
-        addr->sin6_family = AF_INET6;
-        addr->sin6_port = htons(port);
-        inet_pton(AF_INET6, address.empty() ? "::1" : address.c_str(), &addr->sin6_addr);
-
-        sockaddrinfo = reinterpret_cast<sockaddr_storage *>(addr);
-    }
-}
-
-int BasicSocket::sockfd()
+net::SocketHandle BasicSocket::handle() const noexcept
 {
     return socketfd;
 }
 
-bool BasicSocket::setSocketOpt(int item, int opt, const void *val, socklen_t len)
+bool BasicSocket::setSocketOpt(int level, int opt, const void *val, net::SockLen len)
 {
-    return setsockopt(socketfd, item, opt, val, len) == 0;
+    if (!net::isValid(socketfd))
+    {
+        return false;
+    }
+    return ::setsockopt(socketfd, level, opt, static_cast<const char *>(val), len) == 0;
 }
 
 bool BasicSocket::setBlocking(bool block)
 {
-    if (socketfd <= 0)
+    if (!net::isValid(socketfd))
     {
         return false;
     }
+    return net::setNonBlocking(socketfd, !block);
+}
 
-    auto flag = fcntl(socketfd, F_GETFL);
-    if (flag == -1)
-    {
-        return false;
-    }
+bool BasicSocket::setReuseAddress(bool enable)
+{
+    int yes = enable ? 1 : 0;
+    return setSocketOpt(SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+}
 
-    return fcntl(socketfd, F_SETFL, flag | O_NONBLOCK) != -1;
+bool BasicSocket::setNoDelay(bool enable)
+{
+    int yes = enable ? 1 : 0;
+    return setSocketOpt(IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+}
+
+bool BasicSocket::hasAddress() const noexcept
+{
+    return hasAddressValue;
+}
+
+const sockaddr_storage &BasicSocket::addressStorage() const noexcept
+{
+    return address;
+}
+
+net::SockLen BasicSocket::addressLength() const noexcept
+{
+    return SocketConfig::addressLen(address);
 }

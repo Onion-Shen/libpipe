@@ -1,183 +1,206 @@
 #include "ZlibWrapper.h"
+
+#include "UtilDef.h"
+
+#include <algorithm>
+#include <climits>
 #include <cstring>
-#include <string>
 
-std::vector<Util::byte> Zlib::zlib_compress(Util::byte *bytes, size_t len)
+namespace
 {
-    if (!bytes || len == 0)
-    {
-        return {};
-    }
+constexpr size_t kDefaultMaxOutput = 64ull * 1024 * 1024;
 
-    Byte dest[102400];
-    uLong compressedBufferLen = 102400;
-
-    auto err = compress(dest, &compressedBufferLen, bytes, len);
-    if (err != Z_OK)
-    {
-        throwError("zlib compress error : " + std::to_string(err));
-        return {};
-    }
-
-    auto compressedBuffer = std::vector<Util::byte>(compressedBufferLen);
-    for (decltype(compressedBufferLen) i = 0; i < compressedBufferLen; ++i)
-    {
-        compressedBuffer[i] = dest[i];
-    }
-    return compressedBuffer;
+bool isValidInput(const void *bytes, size_t len)
+{
+    return bytes != nullptr && len > 0;
 }
 
-std::vector<Util::byte> Zlib::zlib_uncompress(Util::byte *bytes, size_t len)
+int initDeflate(z_stream &stream, int windowBits)
 {
-    if (!bytes || len == 0)
+    std::memset(&stream, 0, sizeof(stream));
+    return deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, windowBits, 8, Z_DEFAULT_STRATEGY);
+}
+
+int initInflate(z_stream &stream, int windowBits)
+{
+    std::memset(&stream, 0, sizeof(stream));
+    return inflateInit2(&stream, windowBits);
+}
+
+std::vector<Util::byte> deflateBuffer(const void *bytes, size_t len, int windowBits)
+{
+    if (!isValidInput(bytes, len))
     {
         return {};
     }
 
-    Byte dest[102400];
-    uLong deslLen = 1024000;
-    auto err = uncompress(dest, &deslLen, bytes, len);
-    if (err != Z_OK)
+    z_stream stream;
+    if (initDeflate(stream, windowBits) != Z_OK)
     {
-        throwError("zlib uncompress error : " + std::to_string(err));
-        return {};
+        throwError("deflateInit2 failed");
     }
 
-    auto uncompressedBuffer = std::vector<Util::byte>(deslLen);
-    for (decltype(deslLen) i = 0; i < deslLen; ++i)
+    stream.next_in = const_cast<Bytef *>(static_cast<const Bytef *>(bytes));
+    stream.avail_in = static_cast<uInt>(len);
+
+    std::vector<Util::byte> output(std::max<size_t>(compressBound(static_cast<uLong>(len)), 64));
+    int result = Z_OK;
+    while (result == Z_OK)
     {
-        uncompressedBuffer[i] = dest[i];
+        if (stream.total_out >= output.size())
+        {
+            output.resize(output.size() * 2);
+        }
+        stream.next_out = output.data() + stream.total_out;
+        stream.avail_out = static_cast<uInt>(output.size() - stream.total_out);
+        result = deflate(&stream, Z_FINISH);
     }
-    return uncompressedBuffer;
+
+    auto size = stream.total_out;
+    deflateEnd(&stream);
+
+    if (result != Z_STREAM_END)
+    {
+        throwError("deflate failed: " + std::to_string(result));
+    }
+
+    output.resize(size);
+    return output;
+}
+
+std::vector<Util::byte> inflateBuffer(const void *bytes, size_t len, int windowBits, size_t maxOutput)
+{
+    if (!isValidInput(bytes, len))
+    {
+        return {};
+    }
+    if (maxOutput == 0)
+    {
+        maxOutput = kDefaultMaxOutput;
+    }
+
+    z_stream stream;
+    if (initInflate(stream, windowBits) != Z_OK)
+    {
+        throwError("inflateInit2 failed");
+    }
+
+    stream.next_in = const_cast<Bytef *>(static_cast<const Bytef *>(bytes));
+    stream.avail_in = static_cast<uInt>(std::min<size_t>(len, static_cast<size_t>(UINT_MAX)));
+
+    std::vector<Util::byte> output(std::max<size_t>(std::min<size_t>(len * 4 + 64, maxOutput), 64));
+    int result = Z_OK;
+    while (true)
+    {
+        if (stream.total_out >= output.size())
+        {
+            if (output.size() >= maxOutput)
+            {
+                inflateEnd(&stream);
+                throwError("decompressed data exceeds limit");
+            }
+            output.resize(std::min<size_t>(output.size() * 2, maxOutput));
+        }
+
+        stream.next_out = output.data() + stream.total_out;
+        stream.avail_out = static_cast<uInt>(output.size() - stream.total_out);
+        result = inflate(&stream, Z_NO_FLUSH);
+
+        if (result == Z_STREAM_END)
+        {
+            break;
+        }
+        if (result == Z_BUF_ERROR)
+        {
+            if (stream.total_out < output.size())
+            {
+                break; // truncated input
+            }
+            continue; // output buffer exhausted; grow on next iteration
+        }
+        if (result != Z_OK)
+        {
+            break;
+        }
+    }
+
+    auto size = stream.total_out;
+    inflateEnd(&stream);
+
+    if (result != Z_STREAM_END)
+    {
+        throwError("inflate failed: " + std::to_string(result));
+    }
+
+    output.resize(size);
+    return output;
+}
+} // namespace
+
+std::vector<Util::byte> Zlib::zlib_compress(const void *bytes, size_t len)
+{
+    return deflateBuffer(bytes, len, MAX_WBITS);
+}
+
+std::vector<Util::byte> Zlib::zlib_uncompress(const void *bytes, size_t len, size_t maxOutput)
+{
+    return inflateBuffer(bytes, len, MAX_WBITS, maxOutput);
+}
+
+std::vector<Util::byte> Zlib::gzip_compress(const void *bytes, size_t len)
+{
+    return deflateBuffer(bytes, len, MAX_WBITS + 16);
+}
+
+std::vector<Util::byte> Zlib::gzip_decompress(const void *bytes, size_t len, size_t maxOutput)
+{
+    return inflateBuffer(bytes, len, MAX_WBITS + 16, maxOutput);
 }
 
 int Zlib::gzlib_compress(Bytef *data, uLong ndata, Bytef *zdata, uLong *nzdata)
 {
-    if (!data || ndata == 0 || !zdata || *nzdata == 0)
+    if (!data || ndata == 0 || !zdata || !nzdata || *nzdata == 0)
     {
         return -1;
     }
 
-    z_stream c_stream;
-    int err = 0;
-
-    if (data && ndata > 0)
+    try
     {
-        c_stream.zalloc = nullptr;
-        c_stream.zfree = nullptr;
-        c_stream.opaque = nullptr;
-
-        //只有设置为MAX_WBITS + 16才能在在压缩文本中带header和trailer
-        if (deflateInit2(&c_stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, MAX_WBITS + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK)
+        auto compressed = gzip_compress(data, ndata);
+        if (compressed.empty() || compressed.size() > *nzdata)
         {
             return -1;
         }
-
-        c_stream.next_in = data;
-        c_stream.avail_in = ndata;
-        c_stream.next_out = zdata;
-        c_stream.avail_out = *nzdata;
-
-        while (c_stream.avail_in != 0 && c_stream.total_out < *nzdata)
-        {
-            if (deflate(&c_stream, Z_NO_FLUSH) != Z_OK)
-            {
-                return -1;
-            }
-        }
-
-        if (c_stream.avail_in != 0)
-        {
-            return c_stream.avail_in;
-        }
-
-        for (;;)
-        {
-            if ((err = deflate(&c_stream, Z_FINISH)) == Z_STREAM_END)
-            {
-                break;
-            }
-
-            if (err != Z_OK)
-            {
-                return -1;
-            }
-        }
-
-        if (deflateEnd(&c_stream) != Z_OK)
-        {
-            return -1;
-        }
-
-        *nzdata = c_stream.total_out;
-
+        std::memcpy(zdata, compressed.data(), compressed.size());
+        *nzdata = static_cast<uLong>(compressed.size());
         return 0;
     }
-    return -1;
+    catch (const std::exception &)
+    {
+        return -1;
+    }
 }
 
 int Zlib::gzlib_uncompress(Byte *zdata, uLong nzdata, Byte *data, uLong *ndata)
 {
-    if (!data || ndata == 0 || !zdata || *ndata == 0)
+    if (!data || !ndata || *ndata == 0 || !zdata || nzdata == 0)
     {
         return -1;
     }
 
-    int err = 0;
-    //decompression stream
-    z_stream d_stream;
-    static char dummy_head[2] =
-        {
-            0x8 + 0x7 * 0x10,
-            (((0x8 + 0x7 * 0x10) * 0x100 + 30) / 31 * 31) & 0xFF,
-        };
-
-    d_stream.zalloc = nullptr;
-    d_stream.zfree = nullptr;
-    d_stream.opaque = nullptr;
-    d_stream.next_in = zdata;
-    d_stream.avail_in = 0;
-    d_stream.next_out = data;
-
-    //只有设置为MAX_WBITS + 16才能在解压带header和trailer的文本
-    if (inflateInit2(&d_stream, MAX_WBITS + 16) != Z_OK)
+    try
     {
-        return -1;
-    }
-
-    while (d_stream.total_out < *ndata && d_stream.total_in < nzdata)
-    {
-        d_stream.avail_in = d_stream.avail_out = 1; /* force small buffers */
-
-        if ((err = inflate(&d_stream, Z_NO_FLUSH)) == Z_STREAM_END)
+        auto uncompressed = gzip_decompress(zdata, nzdata, *ndata);
+        if (uncompressed.empty() || uncompressed.size() > *ndata)
         {
-            break;
+            return -1;
         }
-
-        if (err != Z_OK)
-        {
-            if (err == Z_DATA_ERROR)
-            {
-                d_stream.next_in = (Bytef *)dummy_head;
-                d_stream.avail_in = sizeof(dummy_head);
-                if ((err = inflate(&d_stream, Z_NO_FLUSH)) != Z_OK)
-                {
-                    return -1;
-                }
-            }
-            else
-            {
-                return -1;
-            }
-        }
+        std::memcpy(data, uncompressed.data(), uncompressed.size());
+        *ndata = static_cast<uLong>(uncompressed.size());
+        return 0;
     }
-
-    if (inflateEnd(&d_stream) != Z_OK)
+    catch (const std::exception &)
     {
         return -1;
     }
-
-    *ndata = d_stream.total_out;
-
-    return 0;
 }

@@ -1,34 +1,28 @@
 #ifndef XML_LEXER_H
 #define XML_LEXER_H
 
+#include "LexerReader.h"
 #include "UtilDef.h"
 #include "XMLTok.h"
-#include "LexerReader.h"
+
+#include <string>
+#include <vector>
 
 class XMLLex
 {
-public:
-    XMLLex(std::string filePath);
-    XMLLex(std::list<Util::byte> bData);
-    
-    XMLTok * getNextTok();
-private:
-    std::shared_ptr<LexerReader> reader;
-    TokType state;
-    TokType lastTokType;
-    std::string localCache;
-private:
-    std::tuple<Util::byte,bool> getNextChar();
-    
-    void initState(int16_t ch);
-    void tagStartState(int16_t ch);
-    XMLTok * commentState(int16_t ch);
-    XMLTok * fileAttributeState(int16_t ch);
-    XMLTok * tagEndState(int16_t ch);
-    XMLTok * tagDeclareState(int16_t ch);
-    XMLTok * contentState(int16_t ch);
-    XMLTok * docTypeState(int16_t ch);
-    XMLTok * CDataState(int16_t ch);
+  public:
+    explicit XMLLex(std::string filePath);
+    explicit XMLLex(std::vector<Util::byte> binaryData);
+
+    /// Returns the next token, or nullptr at end of input.
+    /// Throws std::runtime_error on malformed input.
+    XMLTok *getNextTok();
+
+  private:
+    XMLTok *nextToken();
+    XMLTok *lexMarkup();
+
+    LexerReader reader_;
 };
 
 #endif

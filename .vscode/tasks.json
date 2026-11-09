@@ -1,0 +1,59 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "cmake: configure (dev)",
+            "type": "shell",
+            "command": "cmake",
+            "args": ["--preset", "dev"],
+            "problemMatcher": []
+        },
+        {
+            "label": "cmake: build (dev)",
+            "type": "shell",
+            "command": "cmake",
+            "args": ["--build", "--preset", "dev"],
+            "dependsOn": "cmake: configure (dev)",
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "problemMatcher": ["$gcc"]
+        },
+        {
+            "label": "cmake: test (dev)",
+            "type": "shell",
+            "command": "ctest",
+            "args": ["--preset", "dev", "--output-on-failure"],
+            "dependsOn": "cmake: build (dev)",
+            "group": {
+                "kind": "test",
+                "isDefault": true
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "cmake: configure (release)",
+            "type": "shell",
+            "command": "cmake",
+            "args": ["--preset", "release"],
+            "problemMatcher": []
+        },
+        {
+            "label": "cmake: build (release)",
+            "type": "shell",
+            "command": "cmake",
+            "args": ["--build", "--preset", "release"],
+            "dependsOn": "cmake: configure (release)",
+            "group": "build",
+            "problemMatcher": ["$gcc"]
+        },
+        {
+            "label": "cmake: clean (dev)",
+            "type": "shell",
+            "command": "cmake",
+            "args": ["--build", "--preset", "dev", "--target", "clean"],
+            "problemMatcher": []
+        }
+    ]
+}

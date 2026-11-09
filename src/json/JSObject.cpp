@@ -1,203 +1,290 @@
 #include "JSObject.h"
-#include "STLExtern.h"
-#include "UtilDef.h"
 
-#pragma mark -- JSObject
-JSObject::JSObject()
+#include <charconv>
+#include <cstdlib>
+#include <iomanip>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <utility>
+
+namespace
 {
-    objectType = TokenType::Null;
+std::string formatDouble(double value)
+{
+    std::ostringstream stream;
+    stream << std::setprecision(std::numeric_limits<double>::max_digits10) << value;
+    return stream.str();
+}
+} // namespace
+
+JSObject::JSObject(TokenType type) : objectType(type)
+{
 }
 
-std::string JSObject::toString()
+std::string JSObject::toString() const
 {
     return "null";
 }
 
-std::ostream & operator << (std::ostream &os,JSObject *obj)
+JSNumber::JSNumber(std::string_view text, TokenType type)
 {
-    if (obj)
+    if (type == TokenType::Boolean)
     {
-        os<<obj->toString();
+        objectType = TokenType::Boolean;
+        numberVal.intVal = text == "true" ? 1 : 0;
+        return;
     }
-    return os;
+
+    if (type == TokenType::Integer)
+    {
+        std::int64_t value = 0;
+        auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (result.ec == std::errc() && result.ptr == text.data() + text.size())
+        {
+            objectType = TokenType::Integer;
+            numberVal.intVal = value;
+            return;
+        }
+    }
+
+    if (type != TokenType::Integer && type != TokenType::Float)
+    {
+        throw std::invalid_argument("unsupported JSNumber token type");
+    }
+
+    auto textValue = std::string(text);
+    char *end = nullptr;
+    auto value = std::strtod(textValue.c_str(), &end);
+    if (end != textValue.c_str() + textValue.size())
+    {
+        throw std::invalid_argument("invalid number in JSON input");
+    }
+
+    objectType = TokenType::Float;
+    numberVal.floatVal = value;
 }
 
-std::ostream & operator << (std::ostream &os,JSObject &obj)
+JSNumber::JSNumber(std::int64_t value)
 {
-    os<<obj.toString();
-    return os;
+    objectType = TokenType::Integer;
+    numberVal.intVal = value;
 }
 
-#pragma mark -- JSNumber
-JSNumber::JSNumber(std::string _str,TokenType _type)
+JSNumber::JSNumber(double value)
 {
-    if (_type == TokenType::Integer)
-    {
-        objectType = _type;
-        numberVal.intVal = atol(_str.c_str());
-    }
-    else if (_type == TokenType::Float)
-    {
-        objectType = _type;
-        numberVal.floatVal = atof(_str.c_str());
-    }
-    else if (_type == TokenType::Boolean)
-    {
-        objectType = _type;
-        numberVal.intVal = _str == "true" ? 1 : 0;
-    }
-    else 
-    {
-        throwError("unexcept JSNumber initial params");
-    }
+    objectType = TokenType::Float;
+    numberVal.floatVal = value;
 }
 
-std::string JSNumber::toString()
+JSNumber::JSNumber(bool value)
 {
-    auto strRef = std::string();
-    
+    objectType = TokenType::Boolean;
+    numberVal.intVal = value ? 1 : 0;
+}
+
+std::int64_t JSNumber::integerValue() const
+{
     switch (objectType)
     {
-        case TokenType::Integer:
-            strRef += std::to_string(numberVal.intVal);
-            break;
-        case TokenType::Float:
-            strRef += std::to_string(numberVal.floatVal);
-            break;
-        case TokenType::Boolean:
-            strRef += numberVal.intVal == 1 ? "true" : "false";
-            break;
-        default:
-            break;
+    case TokenType::Integer:
+    case TokenType::Boolean:
+        return numberVal.intVal;
+    case TokenType::Float:
+        return static_cast<std::int64_t>(numberVal.floatVal);
+    default:
+        return 0;
     }
-    
-    return strRef;
 }
 
-#pragma mark -- JSString
-JSString::JSString(std::string _str)
+double JSNumber::floatValue() const
 {
-    strRef = _str.empty()?nullptr:new std::string(_str);
+    switch (objectType)
+    {
+    case TokenType::Float:
+        return numberVal.floatVal;
+    case TokenType::Integer:
+    case TokenType::Boolean:
+        return static_cast<double>(numberVal.intVal);
+    default:
+        return 0.0;
+    }
+}
+
+bool JSNumber::booleanValue() const
+{
+    return integerValue() != 0;
+}
+
+std::string JSNumber::toString() const
+{
+    switch (objectType)
+    {
+    case TokenType::Integer:
+        return std::to_string(numberVal.intVal);
+    case TokenType::Float:
+        return formatDouble(numberVal.floatVal);
+    case TokenType::Boolean:
+        return numberVal.intVal != 0 ? "true" : "false";
+    default:
+        return "null";
+    }
+}
+
+JSString::JSString(std::string value) : value_(std::move(value))
+{
     objectType = TokenType::String;
 }
 
-JSString::~JSString()
+std::string JSString::escape(std::string_view value)
 {
-    if (strRef)
-    {
-        strRef->clear();
-        delete strRef;
-        strRef = nullptr;
-    }
-}
+    std::string output;
+    output.reserve(value.size() + 2);
+    output.push_back('"');
 
-std::string JSString::toString()
-{
-    auto res = std::string();
-    if (strRef && !strRef->empty())
+    for (auto ch : value)
     {
-        res = std::move(*strRef);
-        
-        if (objectType == TokenType::String)
+        switch (ch)
         {
-            res = "\"" + res + "\"";
-        }
-    }
-    return res;
-}
-
-#pragma mark -- JSArray
-JSArray::JSArray()
-{
-    arrayRef = new std::vector<std::shared_ptr<JSObject>>();
-    objectType = TokenType::Array;
-}
-
-JSArray::~JSArray()
-{
-    if (arrayRef)
-    {
-        STLExtern::releaseVector(arrayRef);
-        delete arrayRef;
-        arrayRef = nullptr;
-    }
-}
-
-void JSArray::addObject(std::shared_ptr<JSObject> obj)
-{
-    if (obj)
-    {
-        arrayRef->emplace_back(obj);
-    }
-}
-
-std::string JSArray::toString()
-{
-    auto res = std::string();
-    if (arrayRef && !arrayRef->empty())
-    {
-        for (auto obj : *arrayRef)
-        {
-            if (res.empty())
+        case '"':
+            output += "\\\"";
+            break;
+        case '\\':
+            output += "\\\\";
+            break;
+        case '\b':
+            output += "\\b";
+            break;
+        case '\f':
+            output += "\\f";
+            break;
+        case '\n':
+            output += "\\n";
+            break;
+        case '\r':
+            output += "\\r";
+            break;
+        case '\t':
+            output += "\\t";
+            break;
+        default:
+            if (static_cast<unsigned char>(ch) < 0x20)
             {
-                res += obj->toString();
+                static constexpr char hex[] = "0123456789abcdef";
+                output += "\\u00";
+                output.push_back(hex[(static_cast<unsigned char>(ch) >> 4) & 0x0F]);
+                output.push_back(hex[static_cast<unsigned char>(ch) & 0x0F]);
             }
             else
             {
-                res += "," + obj->toString();
+                output.push_back(ch);
             }
+            break;
         }
     }
-    return res.empty()?res:"[" + res + "]";
+
+    output.push_back('"');
+    return output;
 }
 
-bool JSArray::empty()
+std::string JSString::toString() const
 {
-    return !arrayRef || arrayRef->empty();
+    return escape(value_);
 }
 
-#pragma mark -- JSMap
+JSArray::JSArray()
+{
+    objectType = TokenType::Array;
+}
+
+void JSArray::addObject(std::shared_ptr<JSObject> object)
+{
+    if (object)
+    {
+        objects_.push_back(std::move(object));
+    }
+}
+
+std::string JSArray::toString() const
+{
+    std::string output = "[";
+    bool first = true;
+
+    for (const auto &object : objects_)
+    {
+        if (!first)
+        {
+            output.push_back(',');
+        }
+        first = false;
+        output += object ? object->toString() : "null";
+    }
+
+    output.push_back(']');
+    return output;
+}
+
 JSMap::JSMap()
 {
-    mapRef = new std::map<std::string,std::shared_ptr<JSObject>>();
     objectType = TokenType::Map;
-}
-
-JSMap::~JSMap()
-{
-    if (mapRef)
-    {
-        STLExtern::releaseMap(mapRef);
-        delete mapRef;
-        mapRef = nullptr;
-    }
 }
 
 void JSMap::setObjectAndKey(std::string key, std::shared_ptr<JSObject> value)
 {
-    if (!key.empty() && value)
+    if (key.empty() || !value)
     {
-        auto pair = std::make_pair(key, value);
-        mapRef->emplace(pair);
+        return;
+    }
+
+    auto iterator = entries_.find(key);
+    if (iterator == entries_.end())
+    {
+        entries_.emplace(std::move(key), std::move(value));
+    }
+    else
+    {
+        iterator->second = std::move(value);
     }
 }
 
-std::string JSMap::toString()
+std::shared_ptr<JSObject> JSMap::objectForKey(std::string_view key) const
 {
-    auto res = std::string();
-    if (mapRef && !mapRef->empty())
+    auto iterator = entries_.find(std::string(key));
+    return iterator == entries_.end() ? nullptr : iterator->second;
+}
+
+std::string JSMap::toString() const
+{
+    std::string output = "{";
+    bool first = true;
+
+    for (const auto &[key, value] : entries_)
     {
-        for (auto pair : *mapRef)
+        if (!first)
         {
-            if (res.empty())
-            {
-                res += pair.first + ":" + pair.second->toString();
-            }
-            else
-            {
-                res += "," + pair.first + ":" + pair.second->toString();
-            }
+            output.push_back(',');
         }
+        first = false;
+        output += JSString::escape(key);
+        output.push_back(':');
+        output += value ? value->toString() : "null";
     }
-    return res.empty()?res:"{" + res + "}";
+
+    output.push_back('}');
+    return output;
+}
+
+std::ostream &operator<<(std::ostream &os, const JSObject &object)
+{
+    os << object.toString();
+    return os;
+}
+
+std::ostream &operator<<(std::ostream &os, const JSObject *object)
+{
+    if (object)
+    {
+        os << *object;
+    }
+    return os;
 }

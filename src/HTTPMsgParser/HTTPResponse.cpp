@@ -1,88 +1,98 @@
 #include "HTTPResponse.h"
-#include "UtilDef.h"
 
-HTTPResponse::HTTPResponse()
-{
-    version = std::string();
-    statusCode = 0;
-    reason = std::string();
+#include "HTTPCommon.h"
 
-    header = nullptr;
-
-    body = std::basic_string<Util::byte>();
-}
+#include <utility>
 
 void HTTPResponse::initParameter()
 {
-    version.clear();
-    statusCode = 0;
+    version = "HTTP/1.1";
+    statusCode = 200;
     reason.clear();
-
-    if (header)
-    {
-        header->clear();
-    }
-
+    header.clear();
     body.clear();
 }
 
-HTTPResponse::~HTTPResponse()
+void HTTPResponse::addResponseHead(std::string key, std::string value)
 {
-    if (header)
+    if (key.empty() || !http::isValidHeaderText(key) || !http::isValidHeaderText(value))
     {
-        header->clear();
-        delete header;
-        header = nullptr;
+        return;
     }
+    header[std::move(key)] = std::move(value);
 }
 
-std::ostream & operator << (std::ostream &os,HTTPResponse *res)
+void HTTPResponse::setResponseLine(std::string _version, int _statusCode, std::string _reason)
 {
-    if (res)
+    version = std::move(_version);
+    statusCode = _statusCode;
+    reason = std::move(_reason);
+}
+
+void HTTPResponse::setBody(std::string_view data)
+{
+    body.assign(data.data(), data.size());
+}
+
+void HTTPResponse::setContentType(std::string_view contentType)
+{
+    addResponseHead("Content-Type", std::string(contentType));
+}
+
+const std::string *HTTPResponse::headerValue(std::string_view name) const
+{
+    return http::findHeader(header, name);
+}
+
+bool HTTPResponse::hasHeader(std::string_view name) const
+{
+    return headerValue(name) != nullptr;
+}
+
+std::string HTTPResponse::bodyString() const
+{
+    return body;
+}
+
+std::string HTTPResponse::toResponseMessage(bool suppressBody) const
+{
+    auto responseVersion = version.empty() ? "HTTP/1.1" : version;
+    auto responseReason = reason.empty() ? http::reasonPhrase(statusCode) : reason;
+
+    std::map<std::string, std::string> headers = header;
+    const bool bodyAllowed = statusCode >= 200 && statusCode != 204 && statusCode != 304;
+    if (bodyAllowed && !http::findHeader(headers, "Content-Length") && !http::findHeader(headers, "Transfer-Encoding"))
     {
-        os<<*res;
+        headers["Content-Length"] = std::to_string(body.size());
     }
+
+    std::string message;
+    message.reserve(64 + body.size());
+    message += responseVersion + " " + std::to_string(statusCode) + " " + responseReason + "\r\n";
+    for (const auto &[key, value] : headers)
+    {
+        message += key + ": " + value + "\r\n";
+    }
+    message += "\r\n";
+
+    if (!suppressBody && bodyAllowed)
+    {
+        message += body;
+    }
+    return message;
+}
+
+std::ostream &operator<<(std::ostream &os, const HTTPResponse &response)
+{
+    os << response.toResponseMessage();
     return os;
 }
 
-std::ostream & operator << (std::ostream &os,HTTPResponse &res)
+std::ostream &operator<<(std::ostream &os, const HTTPResponse *response)
 {
-    os<<res.toResponseMessage();
+    if (response)
+    {
+        os << *response;
+    }
     return os;
-}
-
-std::string HTTPResponse::toResponseMessage()
-{
-    auto line = version + " " + std::to_string(statusCode) + " " + reason;
-    
-    auto head = std::string();
-    if (header && !header->empty())
-    {
-        for (auto ite : *header) 
-        {
-            head += ite.first + ": " + ite.second + "\r\n";
-        }
-    }
-
-    return line + "\r\n" + head + "\r\n" + std::string(body.begin(),body.end());
-}
-
-void HTTPResponse::addResponseHead(std::string key,std::string value)
-{
-    if (!key.empty() && !value.empty())
-    {
-        if (!header)
-        {
-            header = new std::map<std::string,std::string>();
-        }
-        
-        header->insert({key,value});
-    }
-}
-
-void HTTPResponse::setResponseLine(std::string version,int statusCode,std::string reason)
-{
-    this->version = std::move(version);
-    this->statusCode = statusCode;
-    this->reason = std::move(reason);
 }

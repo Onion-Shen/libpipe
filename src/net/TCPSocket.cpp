@@ -1,72 +1,120 @@
 #include "TCPSocket.h"
-#include "UtilDef.h"
-#include <vector>
-#include <unistd.h>
+
+#include <algorithm>
+#include <climits>
+#include <cstring>
+
+#ifndef _WIN32
+#include <netinet/tcp.h>
+#endif
 
 bool TCPSocket::listen(int backlog)
 {
-    return ::listen(sockfd(), backlog) == 0;
+    return ::listen(socketfd, backlog) == 0;
 }
 
 bool TCPSocket::connect(std::string address, int port)
 {
-    if (!sockaddrinfo)
+    if (!hasAddressValue && !initSockaddr(std::move(address), port))
     {
-        initSockaddr(address, port);
-
-        if (!sockaddrinfo)
-        {
-            throwError("address is null");
-            return false;
-        }
+        return false;
     }
 
-    auto addr = reinterpret_cast<sockaddr *>(sockaddrinfo);
-    auto len = SocketConfig::addressLen(*sockaddrinfo);
-    return ::connect(sockfd(), addr, len) == 0;
+    const auto *addr = reinterpret_cast<const sockaddr *>(&addressStorage());
+    auto len = addressLength();
+    return ::connect(socketfd, addr, len) == 0;
 }
 
-ssize_t TCPSocket::send(void *buffer, size_t len)
+net::IoSize TCPSocket::send(const void *buffer, size_t len)
 {
-    return ::write(sockfd(), buffer, len);
+    if (!net::isValid(socketfd) || (!buffer && len > 0))
+    {
+        return -1;
+    }
+
+    const auto *data = static_cast<const char *>(buffer);
+    size_t total = 0;
+    while (total < len)
+    {
+        auto chunk = std::min<size_t>(len - total, static_cast<size_t>(INT_MAX));
+        auto sent = ::send(socketfd, data + total, static_cast<int>(chunk), net::kSendFlags);
+        if (sent < 0)
+        {
+            auto errorCode = net::lastError();
+            if (net::isInterrupted(errorCode))
+            {
+                continue;
+            }
+            return total > 0 ? static_cast<net::IoSize>(total) : static_cast<net::IoSize>(sent);
+        }
+        if (sent == 0)
+        {
+            break;
+        }
+        total += static_cast<size_t>(sent);
+    }
+    return static_cast<net::IoSize>(total);
 }
 
-ssize_t TCPSocket::receive(std::vector<Util::byte> &ref)
+bool TCPSocket::sendAll(const void *buffer, size_t len)
 {
-    Util::byte tmpBuf[recvBuffSize];
-    auto bytes = recv(sockfd(), tmpBuf, recvBuffSize, 0);
+    size_t offset = 0;
+    const auto *data = static_cast<const char *>(buffer);
+    while (offset < len)
+    {
+        auto sent = send(data + offset, len - offset);
+        if (sent <= 0)
+        {
+            return false;
+        }
+        offset += static_cast<size_t>(sent);
+    }
+    return true;
+}
+
+net::IoSize TCPSocket::receive(void *buffer, size_t len)
+{
+    if (!net::isValid(socketfd) || (!buffer && len > 0))
+    {
+        return -1;
+    }
+    return ::recv(socketfd, static_cast<char *>(buffer), static_cast<int>(std::min<size_t>(len, INT_MAX)), 0);
+}
+
+net::IoSize TCPSocket::receive(std::vector<Util::byte> &ref)
+{
+    auto size = std::max<long>(recvBuffSize, 1);
+    std::vector<Util::byte> buffer(static_cast<size_t>(size));
+    auto bytes = receive(buffer.data(), buffer.size());
     if (bytes > 0)
     {
-        ref.insert(std::end(ref), tmpBuf, tmpBuf + bytes);
+        ref.insert(ref.end(), buffer.begin(), buffer.begin() + bytes);
     }
     return bytes;
 }
 
 std::vector<Util::byte> TCPSocket::receive()
 {
-    Util::byte tmpBuf[recvBuffSize];
-    auto bytes = recv(sockfd(), tmpBuf, recvBuffSize, 0);
-
-    if (bytes == -1)
+    auto size = std::max<long>(recvBuffSize, 1);
+    std::vector<Util::byte> buffer(static_cast<size_t>(size));
+    auto bytes = receive(buffer.data(), buffer.size());
+    if (bytes <= 0)
     {
-        throwError("recv error  " + std::string(gai_strerror(errno)));
-        return std::vector<Util::byte>();
+        return {};
     }
-
-    return std::vector<Util::byte>(tmpBuf, tmpBuf + bytes);
+    return std::vector<Util::byte>(buffer.begin(), buffer.begin() + bytes);
 }
 
 std::shared_ptr<TCPSocket> TCPSocket::accept()
 {
-    auto client = (sockaddr_storage *)malloc(sizeof(sockaddr_storage));
-    socklen_t len = sizeof(sockaddr_storage);
+    sockaddr_storage clientAddr{};
+    net::SockLen len = sizeof(clientAddr);
 
-    auto clientfd = ::accept(sockfd(), reinterpret_cast<sockaddr *>(client), &len);
-    if (clientfd == -1)
+    auto clientfd = ::accept(socketfd, reinterpret_cast<sockaddr *>(&clientAddr), &len);
+    if (!net::isValid(clientfd))
     {
-        throwError("accept error " + std::string(gai_strerror(errno)));
         return nullptr;
     }
-    
-    return std::make_shared<TCPSocket>(clientfd, client, SocketType::TCP);
+
+    return std::make_shared<TCPSocket>(clientfd, clientAddr);
 }

@@ -1,328 +1,287 @@
 #include "HTTPClient.h"
+
+#include "HTTPCommon.h"
 #include "HTTPRecvMsgParser.h"
 
-#ifdef Util_Debug
-#include <cerrno>
-#include <cstdio>
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+#ifndef _WIN32
+#include <sys/time.h>
 #endif
 
-HTTPClient::~HTTPClient()
+namespace
 {
-    if (url)
+constexpr std::size_t kReceiveBufferSize = 16 * 1024;
+
+template <typename SocketType>
+void applyTimeouts(SocketType &socket, long timeoutSeconds)
+{
+    if (timeoutSeconds <= 0)
     {
-        delete url;
-        url = nullptr;
+        return;
     }
 
-    if (httpRequest)
-    {
-        delete httpRequest;
-        httpRequest = nullptr;
-    }
+#ifdef _WIN32
+    auto milliseconds = static_cast<DWORD>(std::min<long>(timeoutSeconds, 24 * 60 * 60)) * 1000;
+    socket.setSocketOpt(SOL_SOCKET, SO_RCVTIMEO, &milliseconds, sizeof(milliseconds));
+    socket.setSocketOpt(SOL_SOCKET, SO_SNDTIMEO, &milliseconds, sizeof(milliseconds));
+#else
+    timeval timeout{};
+    timeout.tv_sec = static_cast<time_t>(std::min<long>(timeoutSeconds, 24 * 60 * 60));
+    socket.setSocketOpt(SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    socket.setSocketOpt(SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+#endif
+}
+} // namespace
 
-    closeConnection();
+HTTPClient::HTTPClient(std::string url, HTTPMethod method) : method_(method), url_(std::move(url))
+{
+    httpRequest_.setRequestLine(methodStr(method_), url_.requestTarget(), "HTTP/1.1");
+    httpRequest_.addRequestHeader("Host", url_.hostHeader());
+    httpRequest_.addRequestHeader("Connection", "close");
+}
+
+std::string HTTPClient::methodStr(HTTPMethod method)
+{
+    switch (method)
+    {
+    case HTTPMethod::GET:
+        return "GET";
+    case HTTPMethod::POST:
+        return "POST";
+    case HTTPMethod::HEAD:
+        return "HEAD";
+    }
+    return "GET";
 }
 
 void HTTPClient::setRequestHeader(std::string key, std::string value)
 {
-    httpRequest->addRequestHeader(key, value);
+    httpRequest_.addRequestHeader(std::move(key), std::move(value));
+}
+
+void HTTPClient::setRequestBody(std::string_view body)
+{
+    httpRequest_.setBody(body);
 }
 
 std::shared_ptr<HTTPResponse> HTTPClient::request()
 {
-    if (isViaSSL) 
-    {
-        return requestViaSSL();
-    }
-    return requestByTCPSocket();
-}
+    lastError_.clear();
 
-void HTTPClient::setHttpRequest()
-{
-    if (!url || url->path.empty())
+    if (!ensureConnection())
     {
-        throwError("url is null");
-        return;
+        return nullptr;
     }
 
-    if (!httpRequest)
+    if (!sendMsg())
     {
-        httpRequest = new HTTPRequest();
-    }
-
-    //=== line ===
-    httpRequest->method = methodStr();
-
-    httpRequest->path = url->path;
-    if (!url->query.empty())
-    {
-        httpRequest->path += "?" + url->query;
-    }
-
-    httpRequest->version = "HTTP/1.1";
-
-    //=== header ===
-    if (url->host.empty())
-    {
-        throwError("url's host is null");
-    }
-    setRequestHeader("Host", url->host);
-}
-
-std::string HTTPClient::methodStr()
-{
-    if (method == HTTPMethod::GET)
-    {
-        return "GET";
-    }
-    else if (method == HTTPMethod::POST)
-    {
-        return "POST";
-    }
-    else if (method == HTTPMethod::HEAD)
-    {
-        return "HEAD";
-    }
-
-    return std::string();
-}
-
-#pragma mark -- http request via ssl
-std::shared_ptr<HTTPResponse> HTTPClient::requestViaSSL()
-{
-    if (!socketViaSSL) 
-    {
-        socketViaSSL = new BIOSocket(true);
-    }
-
-    if (!isConnect) 
-    {
-        isConnect = socketViaSSL->connect(url->host,std::to_string(url->portNumber));
-    }
-
-    try
-    {
-        sendMsg();
-    }
-    catch (const std::exception &e)
-    {
-#ifdef Util_Debug
-        std::cerr << e.what() << std::endl;
-#endif
-        isConnect = false;
+        closeConnection();
         return nullptr;
     }
 
     auto response = recvMsg();
-
-    if (isConnect)
+    if (!response)
     {
-        auto isKeepAlive = false;
-        if (response != nullptr && response->header && !response->header->empty())
-        {
-            auto iter = response->header->find("Connection");
-            if (iter != response->header->end() && iter->second == "Keep-Alive")
-            {
-                isKeepAlive = true;
-            }
-        }
+        closeConnection();
+        return nullptr;
+    }
 
-        if (!isKeepAlive)
-        {
-            isConnect = false;
-            closeConnection();
-        }
+    if (!keepAliveAllowed(*response))
+    {
+        closeConnection();
     }
 
     return response;
 }
 
-#pragma mark -- http request
-std::shared_ptr<HTTPResponse> HTTPClient::requestByTCPSocket()
+bool HTTPClient::ensureConnection()
 {
-    auto address = setSocketParams();
-    if (address == "-1")
+    if (isConnect_)
     {
-        throwError("ip address is invalid");
-        return nullptr;
-    }
-    if (!socket)
-    {
-        throwError("socket is null");
-        return nullptr;
+        return true;
     }
 
-    if (!isConnect)
+    if (url_.isHTTPS())
     {
-        auto port = url->portNumber;
-        if (!socket->connect(address, port))
+        socketViaSSL_ = std::make_unique<BIOSocket>(true);
+        if (!socketViaSSL_->connect(url_.host, std::to_string(url_.portNumber)))
         {
-#ifdef Util_Debug
-            perror("connect() error : ");
-#endif
-            return nullptr;
+            lastError_ = "TLS connect to " + url_.host + " failed";
+            socketViaSSL_.reset();
+            return false;
         }
-        isConnect = true;
+
+        setSocketOptions(*socketViaSSL_);
+        isConnect_ = true;
+        return true;
     }
 
+    addrinfo *addressList = nullptr;
     try
     {
-        sendMsg();
+        addressList = SocketConfig::getAddressInfo(url_.host, std::to_string(url_.portNumber), AddressFamily::Default,
+                                                   SocketType::TCP);
     }
-    catch (const std::exception &e)
+    catch (const std::exception &exception)
     {
-#ifdef Util_Debug
-        std::cerr << e.what() << std::endl;
-#endif
-        isConnect = false;
-        return nullptr;
+        lastError_ = exception.what();
+        return false;
     }
 
-    auto response = recvMsg();
-
-    if (isConnect)
+    for (auto *item = addressList; item != nullptr; item = item->ai_next)
     {
-        auto isKeepAlive = false;
-        if (response != nullptr && response->header && !response->header->empty())
+        if (item->ai_family != AF_INET && item->ai_family != AF_INET6)
         {
-            auto iter = response->header->find("Connection");
-            if (iter != response->header->end() && iter->second == "Keep-Alive")
-            {
-                isKeepAlive = true;
-            }
+            continue;
         }
 
-        if (!isKeepAlive)
+        auto family = item->ai_family == AF_INET6 ? AddressFamily::IPV6 : AddressFamily::IPV4;
+        auto candidate = std::make_unique<TCPSocket>(item->ai_family, family);
+        setSocketOptions(*candidate);
+
+        if (candidate->connect(url_.host, url_.portNumber))
         {
-            isConnect = false;
-            closeConnection();
+            socket_ = std::move(candidate);
+            isConnect_ = true;
+            break;
         }
     }
 
-    return response;
-}
-
-std::string HTTPClient::setSocketParams()
-{
-    auto address = std::string();
-
-    if (!socket)
+    if (addressList)
     {
-        auto host = url->host;
-        auto family = AddressFamily::IPV4;
-        auto port = std::to_string(url->portNumber);
-
-        auto addressList = SocketConfig::getAddressInfo(host, port, family, SocketType::TCP);
-        if (!addressList)
-        {
-            throwError("getAddressInfo() return null");
-            return "-1";
-        }
-
-        auto domain = addressList->ai_family;
-        address = SocketConfig::netAddressToHostAddress(*(addressList->ai_addr));
         freeaddrinfo(addressList);
-        addressList = nullptr;
-
-        socket = new TCPSocket(domain, family);
-
-        setSocketOptions();
     }
 
-    return address;
+    if (!isConnect_)
+    {
+        lastError_ = "connect to " + url_.host + ":" + std::to_string(url_.portNumber) + " failed";
+    }
+
+    return isConnect_;
 }
 
-void HTTPClient::setSocketOptions()
+bool HTTPClient::sendMsg()
 {
-    if (!socket)
+    auto message = httpRequest_.toRequestMessage();
+    if (message.empty())
     {
-        throwError("socket is null");
-        return;
+        lastError_ = "request message is empty";
+        return false;
     }
 
-    //recv buff size
-    int recvBufSize = 1024 * 10;
-    socket->recvBuffSize = recvBufSize;
-    if (!socket->setSocketOpt(SOL_SOCKET, SO_RCVBUF, &recvBufSize, sizeof(recvBufSize)))
+    auto sent = url_.isHTTPS() ? SocketConfig::sendAll(socketViaSSL_.get(), message.data(), message.size())
+                               : SocketConfig::sendAll(socket_.get(), message.data(), message.size());
+    if (!sent)
     {
-#ifdef Util_Debug
-        perror("set recv buff error : ");
-#endif
-        return;
+        lastError_ = "failed to send request";
     }
-
-    //timeout
-    struct timeval timeout = {.tv_sec = timeoutSeconds, .tv_usec = 0};
-    if (!socket->setSocketOpt(SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)))
-    {
-#ifdef Util_Debug
-        perror("set timeout error : ");
-#endif
-    }
-}
-
-void HTTPClient::sendMsg()
-{
-    auto clientMsg = httpRequest->toRequestMessage();
-    if (clientMsg.empty())
-    {
-        throwError("http request message is null");
-        return;
-    }
-
-    auto bytes = const_cast<char *>(clientMsg.c_str());
-    auto size = clientMsg.size();
-
-    if (isViaSSL) 
-    {
-        SocketConfig::sendAll(socketViaSSL,bytes,size);
-    }
-    else 
-    {
-        SocketConfig::sendAll(socket,bytes,size);
-    }
+    return sent;
 }
 
 std::shared_ptr<HTTPResponse> HTTPClient::recvMsg()
 {
-    std::shared_ptr<HTTPResponse> response = nullptr;
+    HTTPRecvMsgParser parser;
+    parser.method = methodStr(method_);
 
-    auto parser = HTTPRecvMsgParser();
-    parser.method = methodStr();
-
-    while (1)
+    while (!parser.is_parse_msg() && !parser.hasError())
     {
-        auto recvbuf = isViaSSL ? socketViaSSL->receive() : socket->receive();
-        if (recvbuf.empty())
+        std::vector<Util::byte> chunk;
+
+        if (url_.isHTTPS())
         {
-            response = parser.msg2res();
-            isConnect = false;
-            closeConnection();
+            chunk = socketViaSSL_->receive(static_cast<int>(kReceiveBufferSize));
+        }
+        else
+        {
+            std::array<Util::byte, kReceiveBufferSize> buffer{};
+            auto bytes = socket_->receive(buffer.data(), buffer.size());
+            if (bytes > 0)
+            {
+                chunk.assign(buffer.begin(), buffer.begin() + bytes);
+            }
+        }
+
+        if (chunk.empty())
+        {
+            parser.markEof();
             break;
         }
 
-        parser.addToCache(recvbuf);
-        if (parser.is_parse_msg())
-        {
-            response = parser.msg2res();
-            break;
-        }
+        parser.addToCache(chunk);
+    }
+
+    auto response = parser.msg2res();
+    if (!response)
+    {
+        lastError_ = parser.errorMessage().empty() ? "connection closed before a complete response was received"
+                                                   : parser.errorMessage();
     }
 
     return response;
 }
 
-void HTTPClient::closeConnection()
+bool HTTPClient::keepAliveAllowed(const HTTPResponse &response) const
 {
-    if (socket)
+    auto requestConnection = httpRequest_.headerValue("Connection");
+    if (!requestConnection || !http::containsToken(*requestConnection, "keep-alive") ||
+        http::containsToken(*requestConnection, "close"))
     {
-        delete socket;
-        socket = nullptr;
+        return false;
     }
 
-    if (socketViaSSL)
+    bool selfDelimited = method_ == HTTPMethod::HEAD || response.statusCode < 200 || response.statusCode == 204 ||
+                         response.statusCode == 304;
+    if (!selfDelimited)
     {
-        delete socketViaSSL;
-        socketViaSSL = nullptr;
+        if (auto transferEncoding = response.headerValue("Transfer-Encoding"))
+        {
+            selfDelimited = http::containsToken(*transferEncoding, "chunked");
+        }
+        else
+        {
+            selfDelimited = response.headerValue("Content-Length") != nullptr;
+        }
     }
+
+    if (!selfDelimited)
+    {
+        return false;
+    }
+
+    if (auto connection = response.headerValue("Connection"))
+    {
+        if (http::containsToken(*connection, "close"))
+        {
+            return false;
+        }
+        if (http::containsToken(*connection, "keep-alive"))
+        {
+            return true;
+        }
+    }
+
+    return response.version == "HTTP/1.1";
+}
+
+void HTTPClient::setSocketOptions(TCPSocket &socket)
+{
+    applyTimeouts(socket, timeoutSeconds);
+}
+
+void HTTPClient::setSocketOptions(BIOSocket &socket)
+{
+    applyTimeouts(socket, timeoutSeconds);
+}
+
+void HTTPClient::closeConnection()
+{
+    isConnect_ = false;
+    socket_.reset();
+    socketViaSSL_.reset();
 }

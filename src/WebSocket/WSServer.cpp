@@ -1,353 +1,372 @@
 #include "WSServer.h"
-#include <sys/select.h>
-#include <sys/errno.h>
-#include <algorithm>
-#include <vector>
-#include "HTTPReqMsgParser.h"
-#include "HTTPResponse.h"
+
 #include "Crypto.h"
+#include "HTTPCommon.h"
+#include "HTTPResponse.h"
+#include "net/Log.h"
 
-void WSServer::setSocket()
+#include <algorithm>
+#include <utility>
+
+namespace
 {
-    auto address = std::string();
-    auto family = AddressFamily::IPV4;
+constexpr std::string_view kWebSocketGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+constexpr std::size_t kMaxHandshakeBytes = 16u * 1024u;
+} // namespace
 
-    auto addressList = SocketConfig::getAddressInfo(address, std::to_string(port), family, SocketType::TCP);
-    if (!addressList)
+WSServer::WSServer(std::uint16_t port, net::ServerOptions options) : net::AsyncTcpServer(port, std::move(options))
+{
+}
+
+void WSServer::setMaxMessageBytes(std::size_t bytes) noexcept
+{
+    maxMessageBytes_ = bytes;
+}
+
+void WSServer::onConnectionOpen(Connection &connection)
+{
+    auto &state = states_[connection.handle()];
+    state.handshake.setLimits(kMaxHandshakeBytes, 0);
+}
+
+void WSServer::onConnectionClose(Connection &connection)
+{
+    auto iter = states_.find(connection.handle());
+    if (iter == states_.end())
     {
-        throwError("getAddressInfo() return null");
         return;
     }
 
-    auto domain = addressList->ai_family;
-    freeaddrinfo(addressList);
-    addressList = nullptr;
+    auto handshaken = iter->second.handshaken;
+    states_.erase(iter);
 
-    sock = std::make_shared<TCPSocket>(domain, family);
-
-    int yes = 1;
-    if (!sock->setSocketOpt(SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)))
+    if (handshaken && onClose)
     {
-        throwError("set SO_REUSEADDR flag error");
-        return;
-    }
-
-    if (!sock->bind(address, port))
-    {
-        throwError("bind() error " + std::string(gai_strerror(errno)));
-        return;
-    }
-
-    if (!sock->listen())
-    {
-        throwError("listen() error " + std::string(gai_strerror(errno)));
+        onClose(connection);
     }
 }
 
-WSClientMsg WSServer::parseRecvData(std::vector<Util::byte> bytes)
+void WSServer::onData(Connection &connection)
 {
-    auto msg = WSClientMsg();
-
-    if (bytes.empty())
-    {
-        return msg;
-    }
-
-    /*
-    %x0：   表示一个延续帧。当Opcode为0时，表示本次数据传输采用了数据分片，当前收到的数据帧为其中一个数据分片。
-    %x1：   表示这是一个文本帧（frame）
-    %x2：   表示这是一个二进制帧（frame）
-    %x3-7： 保留的操作代码，用于后续定义的非控制帧。
-    %x8：   表示连接断开。
-    %x9：   表示这是一个ping操作。
-    %xA：   表示这是一个pong操作。
-    %xB-F： 保留的操作代码，用于后续定义的控制帧。
-    */
-    auto opcode = bytes[0] & 15;
-
-    if (opcode == 0x8)
-    {
-        msg.connect = false;
-        return msg;
-    }
-
-    if (opcode == 0x1)
-    {
-        msg.type = WSClientMsgType::Text;
-    }
-    else if (opcode == 0x2)
-    {
-        msg.type = WSClientMsgType::Bolb;
-    }
-
-    auto len = bytes.size();
-
-    auto data = std::vector<Util::byte>(); //数据
-    auto mask = std::vector<Util::byte>(); //掩码(4位)
-
-    //第二个字节的后7位表示数据的长度
-    auto code_len = bytes[1] & 127;
-
-    if (code_len == 126)
-    {
-        //等于126，用后面相邻的2个字节来保存一个64bit位的无符号整数作为数据的长度,mask从第5个字节(4)开始
-        for (auto i = 4; i < len; ++i)
-        {
-            if (i >= 8)
-            {
-                data.push_back(bytes[i]);
-            }
-            else
-            {
-                mask.push_back(bytes[i]);
-            }
-        }
-    }
-    else if (code_len > 126)
-    {
-        //大于126，用后面相邻的8个字节来保存一个64bit位的无符号整数作为数据的长度,mask从第11个字节(10)开始
-        for (auto i = 10; i < len; ++i)
-        {
-            if (i >= 14)
-            {
-                data.push_back(bytes[i]);
-            }
-            else
-            {
-                mask.push_back(bytes[i]);
-            }
-        }
-    }
-    else
-    {
-        //小于126时playload只有1位，所以mask从第三位(2)开始
-        for (auto i = 2; i < len; ++i)
-        {
-            if (i >= 6)
-            {
-                data.push_back(bytes[i]);
-            }
-            else
-            {
-                mask.push_back(bytes[i]);
-            }
-        }
-    }
-
-    auto dataSize = data.size();
-    for (auto idx = 0; idx < dataSize; ++idx)
-    {
-        char code = data[idx] ^ mask[idx % 4];
-        msg.msg += code;
-    }
-
-    return msg;
-}
-
-void WSServer::sendMsg(std::string msg, std::shared_ptr<TCPSocket> fd) const
-{
-    if (msg.empty() || !fd)
+    if (connection.input.empty())
     {
         return;
     }
 
-    auto bytes = std::vector<Util::byte>();
-    bytes.push_back(0x81);
-
-    auto length = msg.size();
-    if (length < 126)
+    auto iter = states_.find(connection.handle());
+    if (iter == states_.end())
     {
-        bytes.push_back(length);
-    }
-    else if (length <= 0xFFFF)
-    {
-        bytes.push_back(126); //126不到1个字节，不用转
-
-        auto num = htons(length); //要转成网络字节序
-        bytes.push_back(num & 0xFF);
-        bytes.push_back((num & 0xFF00) >> 8);
-    }
-    else
-    {
-        bytes.push_back(127); //127不到1个字节，不用转
-
-        auto num = htons(length); //要转成网络字节序
-        bytes.push_back(num & 0xFF);
-        bytes.push_back((num & 0xFF00) >> 8);
+        closeNow(connection);
+        return;
     }
 
-    bytes.insert(std::end(bytes), std::begin(msg), std::end(msg));
-    fd->write(bytes.data(), bytes.size()); 
+    if (!iter->second.handshaken)
+    {
+        performHandshake(connection, iter->second);
+        return;
+    }
+
+    processFrames(connection, iter->second);
 }
 
-void WSServer::loop()
+void WSServer::performHandshake(Connection &connection, ConnectionState &state)
 {
-    auto read_fds = fd_set();
-    FD_ZERO(&read_fds);
+    state.handshake.addToCache(connection.input);
+    connection.input.clear();
 
-    auto master = fd_set();
-    FD_ZERO(&master);
-
-    const auto listener = sock->sockfd();
-    FD_SET(listener, &master);
-
-    auto fd_max = listener;
-
-    while (true)
+    auto status = state.handshake.parse();
+    if (status == HTTPReqMsgParser::Status::Incomplete)
     {
-        read_fds = master;
+        return;
+    }
 
-        if (select(fd_max + 1, &read_fds, nullptr, nullptr, nullptr) == -1)
+    if (status == HTTPReqMsgParser::Status::Error)
+    {
+        failHandshake(connection, state.handshake.errorStatus() > 0 ? state.handshake.errorStatus() : 400,
+                      state.handshake.errorMessage());
+        return;
+    }
+
+    if (!http::iequals(state.handshake.method, "GET"))
+    {
+        failHandshake(connection, 405, "WebSocket handshake must use GET");
+        return;
+    }
+
+    auto upgrade = http::findHeader(state.handshake.header, "Upgrade");
+    auto connectionHeader = http::findHeader(state.handshake.header, "Connection");
+    auto key = http::findHeader(state.handshake.header, "Sec-WebSocket-Key");
+    auto version = http::findHeader(state.handshake.header, "Sec-WebSocket-Version");
+
+    if (!upgrade || !http::containsToken(*upgrade, "websocket"))
+    {
+        failHandshake(connection, 400, "missing Upgrade: websocket");
+        return;
+    }
+
+    if (!connectionHeader || !http::containsToken(*connectionHeader, "upgrade"))
+    {
+        failHandshake(connection, 400, "missing Connection: Upgrade");
+        return;
+    }
+
+    if (!version || http::trim(*version) != "13")
+    {
+        failHandshake(connection, 426, "unsupported WebSocket version");
+        return;
+    }
+
+    if (!key)
+    {
+        failHandshake(connection, 400, "missing Sec-WebSocket-Key");
+        return;
+    }
+
+    auto trimmedKey = http::trim(*key);
+    if (trimmedKey.size() != 24 || Crypto::b64decode(trimmedKey).size() != 16)
+    {
+        failHandshake(connection, 400, "invalid Sec-WebSocket-Key");
+        return;
+    }
+
+    auto accept = Crypto::sha1Base64(trimmedKey + std::string(kWebSocketGuid));
+    if (accept.empty())
+    {
+        failHandshake(connection, 500, "failed to compute Sec-WebSocket-Accept");
+        return;
+    }
+
+    std::string response = "HTTP/1.1 101 Switching Protocols\r\n";
+    response += "Upgrade: websocket\r\n";
+    response += "Connection: Upgrade\r\n";
+    response += "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
+    send(connection, response);
+
+    state.handshaken = true;
+
+    if (onOpen)
+    {
+        onOpen(connection);
+    }
+
+    auto remaining = state.handshake.takeRemaining();
+    if (!remaining.empty())
+    {
+        connection.input = std::move(remaining);
+        processFrames(connection, state);
+    }
+}
+
+void WSServer::processFrames(Connection &connection, ConnectionState &state)
+{
+    while (!connection.closed && !connection.input.empty())
+    {
+        auto result = ws::parseFrame(connection.input, true, maxMessageBytes_);
+        if (result.status == ws::ParseStatus::Incomplete)
         {
-            throwError("select error " + std::string(gai_strerror(errno)));
             return;
         }
 
-        for (auto i = 0; i <= fd_max; ++i)
+        if (result.status == ws::ParseStatus::Error)
         {
-            if (!FD_ISSET(i, &read_fds))
+            failProtocol(connection, result.error);
+            return;
+        }
+
+        connection.input.erase(0, result.consumed);
+        auto &frame = result.frame;
+
+        switch (frame.opcode)
+        {
+        case ws::Opcode::Close:
+        {
+            std::uint16_t code = 1000;
+            std::string reason;
+            if (frame.payload.size() == 1)
             {
-                continue;
+                failProtocol(connection, "invalid close payload");
+                return;
             }
-
-            if (i == listener)
+            if (frame.payload.size() >= 2)
             {
-                auto clientfd = handShaking();
-                if (clientfd)
+                code = static_cast<std::uint16_t>((static_cast<std::uint8_t>(frame.payload[0]) << 8) |
+                                                  static_cast<std::uint8_t>(frame.payload[1]));
+                reason = frame.payload.substr(2);
+                if (!ws::isValidCloseCode(code))
                 {
-                    clients[clientfd->sockfd()] = clientfd;
-
-                    FD_SET(clientfd->sockfd(), &master);
-                    fd_max = std::max(clientfd->sockfd(), fd_max);
-                    if (connect)
-                    {
-                        connect(clientfd);
-                    }
+                    failProtocol(connection, "invalid close code");
+                    return;
                 }
-                continue;
-            }
-
-            auto iter = clients.find(i);
-            if (iter == std::end(clients))
-            {
-                continue;
-            }
-
-            auto client = iter->second;
-            while (true)
-            {
-                auto recvBuf = std::vector<Util::byte>();
-                auto bytes = client->receive(recvBuf);
-
-                if (bytes == -1)
+                if (!ws::isValidUtf8(reason))
                 {
-                    //an error occurred
-                    auto errmsg = gai_strerror(errno);
-                    auto errormessage = std::string();
-                    if (errmsg)
-                    {
-                        errormessage += errmsg;
-                        delete errmsg;
-                    }
-
-                    if (error)
-                    {
-                        error(client, errormessage);
-                    }
-                    clients.erase(i);
-                    FD_CLR(i, &master);
-                    break;
-                }
-                else if (bytes == 0)
-                {
-                    //the peer has closed its half side of the connection.
-                    if (close)
-                    {
-                        close(client);
-                    }
-                    clients.erase(i);
-                    FD_CLR(i, &master);
-                    break;
-                }
-                else if (bytes > 0)
-                {
-                    auto msg = parseRecvData(recvBuf);
-                    if (msg.connect)
-                    {
-                        if (receive)
-                        {
-                            receive(client, msg);
-                        }
-                    }
-                    else
-                    {
-                        if (close)
-                        {
-                            close(client);
-                        }
-                        clients.erase(i);
-                        FD_CLR(i, &master);
-                        break;
-                    }
+                    failProtocol(connection, "invalid close reason", 1007);
+                    return;
                 }
             }
+
+            if (!state.closeSent)
+            {
+                state.closeSent = true;
+                send(connection, ws::buildFrame(ws::Opcode::Close, ws::buildClosePayload(code, reason)));
+            }
+            requestClose(connection);
+            return;
+        }
+
+        case ws::Opcode::Ping:
+            send(connection, ws::buildFrame(ws::Opcode::Pong, frame.payload));
+            break;
+
+        case ws::Opcode::Pong:
+            break;
+
+        case ws::Opcode::Text:
+        case ws::Opcode::Binary:
+            if (state.fragmenting)
+            {
+                failProtocol(connection, "new data frame while fragmented message is open");
+                return;
+            }
+            if (!frame.fin)
+            {
+                state.fragmenting = true;
+                state.fragmentOpcode = frame.opcode;
+                state.fragmentPayload = std::move(frame.payload);
+                if (state.fragmentPayload.size() > maxMessageBytes_)
+                {
+                    failProtocol(connection, "message exceeds limit", 1009);
+                    return;
+                }
+                break;
+            }
+            deliver(connection, state, frame.opcode, std::move(frame.payload));
+            break;
+
+        case ws::Opcode::Continuation:
+            if (!state.fragmenting)
+            {
+                failProtocol(connection, "unexpected continuation frame");
+                return;
+            }
+            if (state.fragmentPayload.size() + frame.payload.size() > maxMessageBytes_)
+            {
+                failProtocol(connection, "message exceeds limit", 1009);
+                return;
+            }
+            state.fragmentPayload.append(frame.payload);
+            if (frame.fin)
+            {
+                auto opcode = state.fragmentOpcode;
+                auto payload = std::move(state.fragmentPayload);
+                state.fragmenting = false;
+                state.fragmentPayload.clear();
+                deliver(connection, state, opcode, std::move(payload));
+            }
+            break;
         }
     }
 }
 
-std::shared_ptr<TCPSocket> WSServer::handShaking()
+void WSServer::deliver(Connection &connection, ConnectionState &state, ws::Opcode opcode, std::string payload)
 {
-    auto fd = sock->accept();
-    if (!fd)
+    (void)state;
+
+    if (opcode == ws::Opcode::Text && !ws::isValidUtf8(payload))
     {
-        return nullptr;
+        failProtocol(connection, "invalid UTF-8 in text message", 1007);
+        return;
     }
 
-    auto parser = HTTPReqMsgParser();
-    while (true)
+    if (!onMessage)
     {
-        auto recvbuf = fd->receive();
-        if (recvbuf.empty())
-        {
-            break;
-        }
-
-        parser.addToCache(recvbuf);
-        if (parser.is_parse_msg())
-        {
-            break;
-        }
+        return;
     }
 
-    auto key = parser.header["Sec-WebSocket-Key"];
-    if (key.empty())
+    WSMessage message;
+    message.type = (opcode == ws::Opcode::Text) ? WSMessageType::Text : WSMessageType::Binary;
+    message.data = std::move(payload);
+    onMessage(connection, message);
+}
+
+void WSServer::sendText(Connection &connection, std::string_view text)
+{
+    auto iter = states_.find(connection.handle());
+    if (iter == states_.end() || !iter->second.handshaken || iter->second.closeSent)
     {
-        return nullptr;
+        return;
+    }
+    send(connection, ws::buildFrame(ws::Opcode::Text, text));
+}
+
+void WSServer::sendBinary(Connection &connection, std::string_view data)
+{
+    auto iter = states_.find(connection.handle());
+    if (iter == states_.end() || !iter->second.handshaken || iter->second.closeSent)
+    {
+        return;
+    }
+    send(connection, ws::buildFrame(ws::Opcode::Binary, data));
+}
+
+void WSServer::sendPing(Connection &connection, std::string_view payload)
+{
+    auto iter = states_.find(connection.handle());
+    if (iter == states_.end() || !iter->second.handshaken)
+    {
+        return;
+    }
+    send(connection, ws::buildFrame(ws::Opcode::Ping, payload.substr(0, ws::kMaxControlPayload)));
+}
+
+void WSServer::close(Connection &connection, std::uint16_t code, std::string_view reason)
+{
+    auto iter = states_.find(connection.handle());
+    if (iter != states_.end() && iter->second.handshaken && !iter->second.closeSent)
+    {
+        iter->second.closeSent = true;
+        send(connection, ws::buildFrame(ws::Opcode::Close, ws::buildClosePayload(code, reason)));
+    }
+    requestClose(connection);
+}
+
+void WSServer::failHandshake(Connection &connection, int statusCode, const std::string &message)
+{
+    net::log(net::LogLevel::Debug, "WebSocket handshake rejected: " + message);
+
+    if (onError)
+    {
+        onError(connection, message);
     }
 
-    key += "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-
-    auto sha1_str = Crypto::sha1encode(reinterpret_cast<Util::byte *>(const_cast<char *>(key.c_str())), key.size());
-    if (sha1_str.empty())
+    HTTPResponse response;
+    response.initParameter();
+    response.setResponseLine("HTTP/1.1", statusCode);
+    response.setContentType("text/plain; charset=utf-8");
+    response.setBody(message.empty() ? http::reasonPhrase(statusCode) : message);
+    response.addResponseHead("Connection", "close");
+    if (statusCode == 426)
     {
-        return nullptr;
+        response.addResponseHead("Sec-WebSocket-Version", "13");
     }
 
-    auto u8_str = reinterpret_cast<char *>(const_cast<Util::byte *>(sha1_str.c_str()));
-    auto b64_str = Crypto::b64encode(u8_str);
-    if (b64_str.empty())
+    send(connection, response.toResponseMessage());
+    requestClose(connection);
+}
+
+void WSServer::failProtocol(Connection &connection, const std::string &reason, std::uint16_t code)
+{
+    net::log(net::LogLevel::Debug, "WebSocket protocol error: " + reason);
+
+    if (onError)
     {
-        return nullptr;
+        onError(connection, reason);
     }
 
-    auto response = HTTPResponse();
-    response.setResponseLine("HTTP/1.1", 101, "Switching Protocols");
-    response.addResponseHead("Upgrade", "websocket");
-    response.addResponseHead("Connection", "Upgrade");
-    response.addResponseHead("Sec-WebSocket-Accept", b64_str);
-
-    auto msg = response.toResponseMessage();
-    fd->write(msg, msg.size());
-
-    return fd;
+    auto iter = states_.find(connection.handle());
+    if (iter != states_.end() && iter->second.handshaken && !iter->second.closeSent)
+    {
+        iter->second.closeSent = true;
+        send(connection, ws::buildFrame(ws::Opcode::Close, ws::buildClosePayload(code, reason)));
+    }
+    requestClose(connection);
 }

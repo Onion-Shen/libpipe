@@ -1,87 +1,68 @@
 #include "XMLParser.h"
-#include <algorithm>
-#include "Strings.h"
 
-XMLParser::XMLParser(std::string filePath,bool _isHTML)
+#include <algorithm>
+#include <stdexcept>
+#include <utility>
+
+XMLParser::XMLParser(std::string filePath, bool html)
+    : lex(std::make_unique<XMLLex>(std::move(filePath))), isHTML(html)
 {
-    isHTML = _isHTML;
-    htmlTokQueue = nullptr;
-    tokenStack = std::stack<XMLTok *>();
-    elementStack = std::stack<XMLDocument *>();
-    lex = new XMLLex(filePath);
 }
 
-XMLParser::XMLParser(std::list<Util::byte> bData,bool _isHTML)
+XMLParser::XMLParser(std::vector<Util::byte> binaryData, bool html)
+    : lex(std::make_unique<XMLLex>(std::move(binaryData))), isHTML(html)
 {
-    isHTML = _isHTML;
-    htmlTokQueue = nullptr;
-    tokenStack = std::stack<XMLTok *>();
-    elementStack = std::stack<XMLDocument *>();
-    lex = new XMLLex(bData);
 }
 
 XMLParser::~XMLParser()
 {
-    if (lex)
-    {
-        delete lex;
-        lex = nullptr;
-    }
-    
     if (htmlTokQueue)
     {
-        htmlTokQueue->clear();
+        for (auto *token : *htmlTokQueue)
+        {
+            delete token;
+        }
         delete htmlTokQueue;
         htmlTokQueue = nullptr;
     }
+
+    while (!tokenStack.empty())
+    {
+        delete tokenStack.top();
+        tokenStack.pop();
+    }
 }
 
-XMLTok * XMLParser::getNextToken()
+XMLTok *XMLParser::getNextToken()
 {
-    XMLTok *tok = nullptr;
     if (isHTML)
     {
         if (htmlTokQueue && !htmlTokQueue->empty())
         {
-            tok = htmlTokQueue->at(0);
+            auto *token = htmlTokQueue->front();
             htmlTokQueue->pop_front();
+            return token;
         }
+        return nullptr;
     }
-    else
-    {
-        if (lex)
-        {
-            tok = lex->getNextTok();
-        }
-    }
-    return tok;
+
+    return lex->getNextTok();
 }
 
 void XMLParser::getAllToken()
 {
-    if (!lex) 
-    {
-        return;
-    }
-    
     htmlTokQueue = new std::deque<XMLTok *>();
-    
-    while (auto tok = lex->getNextTok())
+    while (auto *token = lex->getNextTok())
     {
-        if (tok && htmlTokQueue)
-        {
-            htmlTokQueue->push_back(tok);
-        }
+        htmlTokQueue->push_back(token);
     }
 }
 
-bool XMLParser::fixNoneSelfClosedTag(std::string name)
+bool XMLParser::fixNoneSelfClosedTag(const std::string &name)
 {
-    auto end = htmlTokQueue->end();
-    return std::find_if(htmlTokQueue->begin(), end, [&name](XMLTok *tok) 
-                        {
-                            return tok->type == TokType::TagEnd && Strings::isPrefix(name, tok->content);
-                        }) == end;
+    return std::none_of(htmlTokQueue->begin(), htmlTokQueue->end(), [&name](const XMLTok *token) {
+        return token->type == TokType::TagEnd && token->tagName() == name;
+    });
 }
 
 std::unique_ptr<XMLDocument> XMLParser::xmlTextToDocument()
@@ -90,156 +71,190 @@ std::unique_ptr<XMLDocument> XMLParser::xmlTextToDocument()
     {
         getAllToken();
     }
-    
-    while (auto tok = getNextToken())
+
+    while (auto *token = getNextToken())
     {
-        switch (tok->type)
+        switch (token->type)
         {
-            case TokType::FileAttribute:
-                tokenStack.push(tok);
-                break;
-            case TokType::TagDeclare:
-                tokenStack.push(tok);
-                parse_tag_declare();
-                break;
-            case TokType::CData:
-                tokenStack.push(tok);
-                parse_cdata();
-                break;
-            case TokType::TagEnd:
-                tokenStack.push(tok);
-                parse_tag_end();
-                break;
-            case TokType::Content:
-                tokenStack.push(tok);
-                parse_content();
-                break;
-            default:
-                break;
+        case TokType::FileAttribute:
+            tokenStack.push(token);
+            break;
+        case TokType::TagDeclare:
+            tokenStack.push(token);
+            parseTagDeclare();
+            break;
+        case TokType::CData:
+            tokenStack.push(token);
+            parseCData();
+            break;
+        case TokType::TagEnd:
+            tokenStack.push(token);
+            parseTagEnd();
+            break;
+        case TokType::Content:
+            tokenStack.push(token);
+            parseContent();
+            break;
+        default:
+            delete token;
+            break;
         }
     }
-    
-    auto head = elementStack.empty() ? nullptr : (elementStack.size() == 1 ? elementStack.top() : nullptr);
-    return std::unique_ptr<XMLDocument>(head);
-}
 
-void XMLParser::parse_content()
-{
-    auto tok = tokenStack.top();
-    
-    auto element = elementStack.top();
-    element->setContent(tok->content);
-    
-    tokenStack.pop();
-    
-    delete tok;
-    tok = nullptr;
-}
-
-void XMLParser::parse_tag_end()
-{
-    auto tok = tokenStack.top();
-    tokenStack.pop();
-    
     if (elementStack.empty())
     {
-        throwError("empty element stack");
+        return nullptr;
     }
-    
-    if (elementStack.top()->tagName != tok->content)
+
+    if (elementStack.size() != 1)
     {
-        throwError("can not match tag start pattern");
+        throw std::runtime_error("XML document has unclosed elements");
     }
-    
-    delete tok;
-    tok = nullptr;
-    
+
+    if (!isHTML && !rootClosed)
+    {
+        throw std::runtime_error("XML document has an unclosed root element: " + elementStack.top()->tagName);
+    }
+
+    auto *root = elementStack.top();
+    elementStack.pop();
+    return std::unique_ptr<XMLDocument>(root);
+}
+
+void XMLParser::parseContent()
+{
+    auto *token = tokenStack.top();
+    tokenStack.pop();
+
+    if (!elementStack.empty())
+    {
+        elementStack.top()->setContent(xml::decodeEntities(token->content));
+    }
+
+    delete token;
+}
+
+void XMLParser::parseCData()
+{
+    auto *token = tokenStack.top();
+    tokenStack.pop();
+
+    if (!elementStack.empty())
+    {
+        elementStack.top()->setContent(token->content);
+        elementStack.top()->isCData = true;
+    }
+
+    delete token;
+}
+
+void XMLParser::parseTagEnd()
+{
+    auto *token = tokenStack.top();
+    tokenStack.pop();
+
+    if (elementStack.empty())
+    {
+        auto name = token->tagName();
+        delete token;
+        if (isHTML)
+        {
+            return;
+        }
+        throw std::runtime_error("unexpected end tag: </" + name + ">");
+    }
+
+    auto expected = token->tagName();
+    auto actual = elementStack.top()->tagName;
+
+    if (actual != expected)
+    {
+        delete token;
+        if (isHTML)
+        {
+            return;
+        }
+        throw std::runtime_error("mismatched end tag: expected </" + actual + "> but found </" + expected + ">");
+    }
+
+    delete token;
+
     if (elementStack.size() == 1)
     {
+        rootClosed = true;
         return;
     }
-    
-    auto subElement = elementStack.top();
+
+    auto *subElement = elementStack.top();
     elementStack.pop();
-    
     elementStack.top()->addChildNode(subElement);
 }
 
-void XMLParser::parse_cdata()
+void XMLParser::parseTagDeclare()
 {
-    auto tok = tokenStack.top();
-    
-    auto element = elementStack.top();
-    element->setContent(tok->content);
-    element->isCData = true;
-    
-    tokenStack.pop();
-    
-    delete tok;
-    tok = nullptr;
-}
+    auto *token = tokenStack.top();
 
-void XMLParser::parse_tag_declare()
-{
-    auto tok = tokenStack.top();
-    
-    if (tok->type != TokType::TagDeclare)
-    {
-        throwError("token type error!");
-    }
-    
-    auto name = tok->tagName();
+    auto name = token->tagName();
     if (name.empty())
     {
-        throwError("empty tag name");
+        tokenStack.pop();
+        delete token;
+        throw std::runtime_error("empty XML tag name");
     }
-    auto element = new XMLDocument(name,isHTML);
-    elementStack.push(element);
-    
-    auto attrDic = tok->attribute();
-    if (!attrDic.empty())
+
+    if (rootClosed && !isHTML)
     {
-        for (auto pair : attrDic)
+        tokenStack.pop();
+        delete token;
+        throw std::runtime_error("XML document has multiple root elements");
+    }
+
+    auto *element = new XMLDocument(name, isHTML);
+    element->isSelfClose = token->isSelfClose;
+
+    for (const auto &[key, value] : token->attribute())
+    {
+        element->setAttribute(key, value);
+    }
+
+    if (isHTML && !token->isSelfClose)
+    {
+        token->isSelfClose = fixNoneSelfClosedTag(name);
+        element->isSelfClose = token->isSelfClose;
+    }
+
+    auto isRoot = elementStack.empty();
+    if (isRoot)
+    {
+        elementStack.push(element);
+        if (token->isSelfClose)
         {
-            element->setAttribute(pair.first, pair.second);
+            rootClosed = true;
         }
     }
-    
-    if (isHTML && !tok->isSelfClose)
+    else if (token->isSelfClose)
     {
-        tok->isSelfClose = fixNoneSelfClosedTag(name);
+        elementStack.top()->addChildNode(element);
     }
-    
-    if (tok->isSelfClose)
+    else
     {
-        elementStack.top()->isSelfClose = true;
-        if (elementStack.size() > 1)
-        {
-            auto subElement = elementStack.top();
-            elementStack.pop();
-            elementStack.top()->addChildNode(subElement);
-        }
+        elementStack.push(element);
     }
-    
+
     tokenStack.pop();
-    
-    delete tok;
-    tok = nullptr;
-    
+
     if (!tokenStack.empty() && tokenStack.top()->type == TokType::FileAttribute)
     {
-        auto fileAttrTok = tokenStack.top();
+        auto *fileAttributeToken = tokenStack.top();
         tokenStack.pop();
-        
-        auto elementTop = elementStack.top();
-        
-        auto fileAttr = fileAttrTok->fileAttribute();
-        for (auto pair : fileAttr)
+
+        for (const auto &[key, value] : fileAttributeToken->fileAttribute())
         {
-            elementTop->setFileAttribute(pair.first, pair.second);
+            element->setFileAttribute(key, value);
         }
-        
-        delete fileAttrTok;
-        fileAttrTok = nullptr;
+
+        delete fileAttributeToken;
     }
+
+    delete token;
 }

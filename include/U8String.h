@@ -1,25 +1,29 @@
 #ifndef U8_STRING_H
 #define U8_STRING_H
 
+#include <cstddef>
 #include <ostream>
-#include "string_container.h"
+#include <string>
+#include <string_view>
 
-class U8String 
+class U8String
 {
-private:
-    string_container *container;
-public:
-    U8String();
-    U8String(const char *src,size_t length = -1);
-    U8String(const U8String &str);
+  public:
+    U8String() = default;
+    U8String(const char *src, std::size_t length = std::string::npos);
+    explicit U8String(std::string value);
 
-    ~U8String();
-public:
-    size_t length();
-    size_t unicode_length();
+    std::size_t length() const noexcept { return data_.size(); }
+    std::size_t unicodeLength() const;
 
-    friend std::ostream & operator << (std::ostream &stream,const U8String &str);
-    friend U8String operator + (const U8String &str,const U8String &otherStr);
+    const std::string &value() const noexcept { return data_; }
+    const char *c_str() const noexcept { return data_.c_str(); }
+
+    friend std::ostream &operator<<(std::ostream &stream, const U8String &str);
+    friend U8String operator+(const U8String &str, const U8String &otherStr);
+
+  private:
+    std::string data_;
 };
 
-#endif 
+#endif

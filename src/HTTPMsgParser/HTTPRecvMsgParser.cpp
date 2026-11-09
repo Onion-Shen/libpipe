@@ -1,338 +1,424 @@
 #include "HTTPRecvMsgParser.h"
-#include <cctype>
-#include <algorithm>
-#include "ZlibWrapper.h"
-#include "Strings.h"
 
-HTTPRecvMsgParser::~HTTPRecvMsgParser()
+#include "HTTPCommon.h"
+#include "ZlibWrapper.h"
+
+#include <algorithm>
+#include <charconv>
+#include <cstring>
+#include <utility>
+
+namespace
 {
-    if (cache)
+constexpr std::string_view kHeaderTerminator = "\r\n\r\n";
+constexpr std::string_view kLfHeaderTerminator = "\n\n";
+constexpr std::string_view kCrLf = "\r\n";
+} // namespace
+
+void HTTPRecvMsgParser::setLimits(size_t maxHeaderBytes, size_t maxBodyBytes)
+{
+    maxHeaderBytes_ = maxHeaderBytes;
+    maxBodyBytes_ = maxBodyBytes;
+}
+
+void HTTPRecvMsgParser::addToCache(const std::vector<Util::byte> &bytes)
+{
+    addToCache(bytes.data(), bytes.size());
+}
+
+void HTTPRecvMsgParser::addToCache(const Util::byte *data, size_t length)
+{
+    if (data && length > 0)
     {
-        cache->clear();
-        delete cache;
-        cache = nullptr;
+        buffer_.append(reinterpret_cast<const char *>(data), length);
     }
 }
 
-HTTPRecvMsgParser::HTTPRecvMsgParser()
+void HTTPRecvMsgParser::addToCache(std::string_view data)
 {
-    state = HTTPMessageParseState::Line;
-    cache = nullptr;
-    version = std::string();
-    status_code = std::string();
-    reason = std::string();
-    header = std::map<std::string,std::string>();
-    content_length = -1;
-    isChunk = false;
-    method = std::string();
+    buffer_.append(data.data(), data.size());
 }
 
-void HTTPRecvMsgParser::addToCache(std::vector<Util::byte> &bytes)
+void HTTPRecvMsgParser::markEof()
 {
-    if (!bytes.empty())
+    eof_ = true;
+}
+
+void HTTPRecvMsgParser::initParams()
+{
+    buffer_.clear();
+    eof_ = false;
+    resetMessage();
+}
+
+void HTTPRecvMsgParser::fail(std::string message)
+{
+    error_ = true;
+    errorMessage_ = std::move(message);
+}
+
+void HTTPRecvMsgParser::resetMessage()
+{
+    version.clear();
+    status_code.clear();
+    reason.clear();
+    header.clear();
+    bodyStart_ = 0;
+    contentLength_ = -1;
+    chunked_ = false;
+    headersParsed_ = false;
+    complete_ = false;
+    error_ = false;
+    errorMessage_.clear();
+}
+
+bool HTTPRecvMsgParser::parseHeaders()
+{
+    if (headersParsed_)
     {
-        if (!cache)
+        return true;
+    }
+
+    auto headerEnd = buffer_.find(kHeaderTerminator);
+    size_t terminatorLength = kHeaderTerminator.size();
+
+    auto lfEnd = buffer_.find(kLfHeaderTerminator);
+    if (headerEnd == std::string::npos || (lfEnd != std::string::npos && lfEnd < headerEnd))
+    {
+        headerEnd = lfEnd;
+        terminatorLength = kLfHeaderTerminator.size();
+    }
+
+    if (headerEnd == std::string::npos)
+    {
+        if (buffer_.size() > maxHeaderBytes_)
         {
-            cache = new std::deque<Util::byte>();
+            fail("response header too large");
         }
-        cache->insert(cache->end(), std::begin(bytes), std::end(bytes));
+        return false;
+    }
+
+    if (headerEnd > maxHeaderBytes_)
+    {
+        fail("response header too large");
+        return false;
+    }
+
+    std::string_view headerBlock(buffer_.data(), headerEnd);
+    bool firstLine = true;
+    size_t lineStart = 0;
+    while (lineStart <= headerBlock.size())
+    {
+        auto lineEnd = headerBlock.find('\n', lineStart);
+        auto line = headerBlock.substr(lineStart, lineEnd == std::string_view::npos
+                                                     ? std::string_view::npos
+                                                     : lineEnd - lineStart);
+        if (!line.empty() && line.back() == '\r')
+        {
+            line.remove_suffix(1);
+        }
+
+        if (firstLine)
+        {
+            auto firstSpace = line.find(' ');
+            auto secondSpace = firstSpace == std::string_view::npos ? std::string_view::npos
+                                                                   : line.find(' ', firstSpace + 1);
+            if (firstSpace == std::string_view::npos)
+            {
+                fail("malformed status line");
+                return false;
+            }
+
+            version = std::string(line.substr(0, firstSpace));
+            auto codePart = line.substr(firstSpace + 1,
+                                        secondSpace == std::string_view::npos ? std::string_view::npos
+                                                                              : secondSpace - firstSpace - 1);
+            reason = secondSpace == std::string_view::npos ? std::string() : std::string(line.substr(secondSpace + 1));
+
+            int status = 0;
+            auto result = std::from_chars(codePart.data(), codePart.data() + codePart.size(), status);
+            if (result.ec != std::errc() || result.ptr != codePart.data() + codePart.size() || status < 100 ||
+                status > 999)
+            {
+                fail("invalid status code");
+                return false;
+            }
+            status_code = std::string(codePart);
+            firstLine = false;
+        }
+        else if (!line.empty())
+        {
+            auto colon = line.find(':');
+            if (colon == std::string_view::npos)
+            {
+                fail("malformed response header");
+                return false;
+            }
+            auto name = http::trim(line.substr(0, colon));
+            auto value = http::trim(line.substr(colon + 1));
+            if (name.empty())
+            {
+                fail("malformed response header");
+                return false;
+            }
+            if (auto existing = http::findHeader(header, name))
+            {
+                *const_cast<std::string *>(existing) += ", " + value;
+            }
+            else
+            {
+                header[name] = std::move(value);
+            }
+        }
+
+        if (lineEnd == std::string_view::npos)
+        {
+            break;
+        }
+        lineStart = lineEnd + 1;
+    }
+
+    if (firstLine)
+    {
+        fail("empty status line");
+        return false;
+    }
+
+    bodyStart_ = headerEnd + terminatorLength;
+    headersParsed_ = true;
+
+    if (auto transferEncoding = http::findHeader(header, "Transfer-Encoding"))
+    {
+        if (http::containsToken(*transferEncoding, "chunked"))
+        {
+            chunked_ = true;
+        }
+        else if (!http::iequals(*transferEncoding, "identity"))
+        {
+            fail("unsupported transfer encoding");
+            return false;
+        }
+    }
+
+    if (!chunked_)
+    {
+        contentLength_ = -1;
+        if (auto contentLength = http::findHeader(header, "Content-Length"))
+        {
+            long long value = 0;
+            auto result = std::from_chars(contentLength->data(), contentLength->data() + contentLength->size(), value);
+            if (result.ec != std::errc() || result.ptr != contentLength->data() + contentLength->size() || value < 0)
+            {
+                fail("invalid Content-Length");
+                return false;
+            }
+            if (static_cast<unsigned long long>(value) > maxBodyBytes_)
+            {
+                fail("response body too large");
+                return false;
+            }
+            contentLength_ = value;
+        }
+    }
+
+    return true;
+}
+
+HTTPRecvMsgParser::ChunkResult HTTPRecvMsgParser::decodeChunked(size_t &consumed, std::string &decoded)
+{
+    size_t position = bodyStart_;
+    decoded.clear();
+
+    while (true)
+    {
+        auto lineEnd = buffer_.find(kCrLf, position);
+        if (lineEnd == std::string::npos)
+        {
+            return ChunkResult::Incomplete;
+        }
+
+        auto sizeText = std::string_view(buffer_).substr(position, lineEnd - position);
+        auto extension = sizeText.find(';');
+        if (extension != std::string_view::npos)
+        {
+            sizeText = sizeText.substr(0, extension);
+        }
+        auto trimmedSize = http::trim(sizeText);
+        if (trimmedSize.empty())
+        {
+            fail("invalid chunk size");
+            return ChunkResult::Error;
+        }
+
+        unsigned long long chunkSize = 0;
+        auto result = std::from_chars(trimmedSize.data(), trimmedSize.data() + trimmedSize.size(), chunkSize, 16);
+        if (result.ec != std::errc() || result.ptr != trimmedSize.data() + trimmedSize.size())
+        {
+            fail("invalid chunk size");
+            return ChunkResult::Error;
+        }
+
+        position = lineEnd + kCrLf.size();
+
+        if (chunkSize == 0)
+        {
+            // Trailer section terminated by an empty line.
+            while (true)
+            {
+                auto trailerEnd = buffer_.find(kCrLf, position);
+                if (trailerEnd == std::string::npos)
+                {
+                    return ChunkResult::Incomplete;
+                }
+                if (trailerEnd == position)
+                {
+                    position += kCrLf.size();
+                    consumed = position - bodyStart_;
+                    return ChunkResult::Complete;
+                }
+                position = trailerEnd + kCrLf.size();
+            }
+        }
+
+        if (chunkSize > maxBodyBytes_ || decoded.size() + chunkSize > maxBodyBytes_)
+        {
+            fail("response body too large");
+            return ChunkResult::Error;
+        }
+
+        if (buffer_.size() < position + chunkSize + kCrLf.size())
+        {
+            return ChunkResult::Incomplete;
+        }
+
+        decoded.append(buffer_, position, static_cast<size_t>(chunkSize));
+        position += static_cast<size_t>(chunkSize);
+
+        if (buffer_.compare(position, kCrLf.size(), kCrLf) != 0)
+        {
+            fail("malformed chunk terminator");
+            return ChunkResult::Error;
+        }
+        position += kCrLf.size();
     }
 }
 
 bool HTTPRecvMsgParser::is_parse_msg()
-{   
-    if (!cache || cache->empty())
-    {
-        return state != HTTPMessageParseState::Line;
-    }
-    
-    auto res = false;
-    if (state == HTTPMessageParseState::Line)
-    {
-        if (parse_line())
-        {
-            state = HTTPMessageParseState::Header;
-            if (!cache->empty())
-            {
-                goto Header;
-            }
-        }
-    }
-    else if (state == HTTPMessageParseState::Header)
-    {
-    Header:
-        if (parse_header())
-        {
-            if (method == "HEAD")
-            {
-                res = true;
-            }
-            else 
-            {
-                state = HTTPMessageParseState::Body;
-                if (!cache->empty())
-                {
-                    goto Body;
-                }
-            }
-        }
-    }
-    else if (state == HTTPMessageParseState::Body)
-    {
-    Body:
-        res = parse_body();
-    }
-    
-    return res;
-}
-
-bool HTTPRecvMsgParser::parse_body()
 {
-    auto res = false;
-    
-    if (content_length != -1)
+    if (error_)
     {
-        long size = cache->size();
-        if (size >= content_length)
-        {
-            res = true;
-        }
+        return false;
     }
-    else if (isChunk)
+    if (complete_)
     {
-        auto idx = -1;
-        auto bytes = {Util::byte('\r'),Util::byte('\n'),Util::byte('0'),Util::byte('\r'),Util::byte('\n'),Util::byte('\r'),Util::byte('\n')};
-        auto ite = std::search(cache->begin(),cache->end(),bytes.begin(),bytes.end());
-        if (ite != cache->end())
-        {
-            idx = ite - cache->begin();
-        }
-        
-        if (idx != -1)
-        {
-            auto count = cache->size() - idx;
-            while (count > 0)
-            {
-                cache->pop_back();
-                count--;
-            }
-            
-            for (decltype(cache->size()) i = 0;i < cache->size() - 1;++i)
-            {
-                if (cache->at(i)     == Util::byte('\r') &&
-                    cache->at(i + 1) == Util::byte('\n'))
-                {
-                    auto isHex = true;
-                    auto hexStr = std::string(cache->begin(),cache->begin() + i);
-                    for (auto ch : hexStr)
-                    {
-                        if (!isxdigit(ch))
-                        {
-                            isHex = false;
-                        }
-                    }
-                    
-                    if (isHex)
-                    {
-                        auto j = i + 2;
-                        while (j > 0)
-                        {
-                            cache->pop_front();
-                            j--;
-                        }
-                    }
-                    
-                    break;
-                }
-            }
-            
-            res = true;
-        }
+        return true;
     }
-    
-    return res;
-}
-
-bool HTTPRecvMsgParser::parse_header()
-{
-    std::initializer_list<Util::byte> bytes;
-    if (method == "HEAD")
-    {
-        bytes = {Util::byte('\r'), Util::byte('\n')};
-    }
-    else
-    {
-        bytes = {Util::byte('\r'), Util::byte('\n'), Util::byte('\r'), Util::byte('\n')};
-    }
-    auto ite = std::search(cache->begin(), cache->end(), bytes.begin(), bytes.end());
-
-    if (ite == cache->end())
+    if (!parseHeaders())
     {
         return false;
     }
 
-    auto idx = ite - cache->begin();
-
-    if (idx != -1)
+    int status = 0;
+    if (!status_code.empty())
     {
-        auto key = std::string();
-        auto value = std::string();
-        auto flag = 0;
-        
-        for (auto i = 0;i < idx;++i)
-        {
-            auto ch = cache->at(0);
-            cache->pop_front();
-            
-            if (ch           == Util::byte('\r') &&
-                cache->at(0) == Util::byte('\n'))
-            {
-                header[key] = value;
-                
-                key.clear();
-                value.clear();
-                
-                flag = 0;
-                
-                i++;
-                cache->pop_front();
-                continue;
-            }
-            
-            if (flag == 0)
-            {
-                if (ch           == Util::byte(':') &&
-                    cache->at(0) == Util::byte(' '))
-                {
-                    flag = 1;
-                    i++;
-                    cache->pop_front();
-                }
-                else
-                {
-                    key += ch;
-                }
-            }
-            else if (flag == 1)
-            {
-                value += ch;
-            }
-        }
-        
-        //pop \r\n\r\n
-        cache->pop_front();
-        cache->pop_front();
-        cache->pop_front();
-        cache->pop_front();
-        
-        auto ite = header.find("Content-Length");
-        if (ite != header.end())
-        {
-            content_length = atol(ite->second.c_str());
-        }
-        else
-        {
-            ite = header.find("Transfer-Encoding");
-            if (ite != header.end())
-            {
-                isChunk = ite->second == "chunked";
-            }
-        }
-    }
-    
-    return true;
-}
-
-bool HTTPRecvMsgParser::parse_line()
-{
-    auto buffer = std::string();
-    auto LF = std::string();
-    
-    while (!cache->empty())
-    {
-        auto ch = cache->at(0);
-        cache->pop_front();
-
-        if (ch == Util::byte('\r') || ch == Util::byte('\n'))
-        {
-            LF += ch;
-            if (LF.size() == 2)
-            {
-                if (LF == "\r\n")
-                {
-                    break;
-                }
-                else
-                {
-                    throwError("invalid http response line format");
-                    return false;
-                }
-            }
-        }
-        else
-        {
-            buffer += ch;
-        }
+        std::from_chars(status_code.data(), status_code.data() + status_code.size(), status);
     }
 
-    if (LF != "\r\n" || buffer.empty())
+    if (http::iequals(method, "HEAD") || (status >= 100 && status < 200) || status == 204 || status == 304)
     {
-        throwError("error occur in parse line");
-        return false;
+        complete_ = true;
+        return true;
     }
 
-    auto lineComponents = Strings::split(buffer, std::string(" "));
-    if (lineComponents.size() != 3)
+    if (chunked_)
     {
-        throwError("invalid http response line format");
-        return false;
+        size_t consumed = 0;
+        std::string decoded;
+        auto result = decodeChunked(consumed, decoded);
+        if (result == ChunkResult::Complete)
+        {
+            complete_ = true;
+        }
+        else if (result == ChunkResult::Error)
+        {
+            return false;
+        }
+        return complete_;
     }
 
-    version = std::move(lineComponents[0]);
-    status_code = std::move(lineComponents[1]);
-    reason = std::move(lineComponents[2]);
+    auto available = buffer_.size() >= bodyStart_ ? buffer_.size() - bodyStart_ : 0;
+    if (contentLength_ >= 0)
+    {
+        complete_ = available >= static_cast<size_t>(contentLength_);
+    }
+    else if (eof_)
+    {
+        complete_ = true;
+    }
 
-    return true;
+    return complete_;
 }
 
 std::shared_ptr<HTTPResponse> HTTPRecvMsgParser::msg2res()
 {
-    auto response = std::make_shared<HTTPResponse>();
-
-    response->setResponseLine(version, atoi(status_code.c_str()), reason);
-    response->header = new std::map<std::string, std::string>(std::move(header));
-
-    auto bufferLen = cache->size();
-    if (bufferLen > 0)
+    if (!is_parse_msg())
     {
-        Util::byte buffer[bufferLen];
-        std::copy(cache->begin(), cache->end(), buffer);
+        return nullptr;
+    }
 
-        Util::byte *ptr = nullptr;
-        size_t size = 0;
+    auto response = std::make_shared<HTTPResponse>();
+    int status = 0;
+    std::from_chars(status_code.data(), status_code.data() + status_code.size(), status);
+    response->setResponseLine(version, status, reason);
+    response->header = header;
 
-        if (header["Content-Encoding"] == "gzip")
+    size_t consumed = bodyStart_;
+    std::string bodyData;
+    std::string decodeError;
+
+    const bool bodyAllowed = status >= 200 && status != 204 && status != 304 && !http::iequals(method, "HEAD");
+    if (bodyAllowed)
+    {
+        if (chunked_)
         {
-            uLong uncompressedBufferLen = bufferLen * 9;
-            Byte uncompressedBuffer[uncompressedBufferLen];
-            if (Zlib::gzlib_uncompress(buffer, bufferLen, uncompressedBuffer, &uncompressedBufferLen) == 0)
+            auto result = decodeChunked(consumed, bodyData);
+            if (result != ChunkResult::Complete)
             {
-                ptr = uncompressedBuffer;
-                size = uncompressedBufferLen;
+                fail("incomplete chunked body");
+                return nullptr;
             }
         }
         else
         {
-            ptr = buffer;
-            size = bufferLen;
+            auto available = buffer_.size() >= bodyStart_ ? buffer_.size() - bodyStart_ : 0;
+            auto bodySize = contentLength_ >= 0 ? std::min(available, static_cast<size_t>(contentLength_)) : available;
+            bodyData.assign(buffer_, bodyStart_, bodySize);
+            consumed = bodyStart_ + bodySize;
         }
 
-        if (ptr && size > 0)
+        if (auto contentEncoding = http::findHeader(header, "Content-Encoding"))
         {
-            auto body = std::basic_string<Util::byte>(ptr, size);
-            response->body = std::move(body);
+            if (http::containsToken(*contentEncoding, "gzip") || http::iequals(*contentEncoding, "x-gzip"))
+            {
+                try
+                {
+                    auto decompressed = Zlib::gzip_decompress(bodyData.data(), bodyData.size(), maxBodyBytes_);
+                    bodyData.assign(reinterpret_cast<const char *>(decompressed.data()), decompressed.size());
+                }
+                catch (const std::exception &exception)
+                {
+                    decodeError = std::string("gzip decode failed: ") + exception.what();
+                }
+            }
         }
     }
 
+    response->setBody(bodyData);
+    buffer_.erase(0, std::min(consumed, buffer_.size()));
+    resetMessage();
+    if (!decodeError.empty())
+    {
+        fail(std::move(decodeError));
+    }
     return response;
 }

@@ -1,165 +1,165 @@
 #include "JSONParser.h"
-#include "UtilDef.h"
 
-JSONParser::JSONParser(std::string filePath)
+#include <stdexcept>
+#include <utility>
+
+JSONParser::JSONParser(std::string filePath) : lexer_(std::make_unique<JSONLexer>(std::move(filePath)))
 {
-    lexer = std::make_shared<JSONLexer>(filePath);
 }
 
-JSONParser::JSONParser(std::list<Util::byte> binaryData)
+JSONParser::JSONParser(std::vector<Util::byte> binaryData)
+    : lexer_(std::make_unique<JSONLexer>(std::move(binaryData)))
 {
-    lexer = std::make_shared<JSONLexer>(binaryData);
 }
 
 std::shared_ptr<JSObject> JSONParser::tokenToJSObject()
 {
-    if (!lexer)
-    {
-        throwError("lexer is nullptr");
-        return nullptr;
-    }
-    
-    auto token = lexer->getNextToken();
-    return parserMainLoop(token);
-}
-
-std::shared_ptr<JSObject> JSONParser::parserMainLoop(std::shared_ptr<JSONToken> &token)
-{
-    std::shared_ptr<JSObject> ptr = nullptr;
-    
+    auto token = lexer_->getNextToken();
     if (!token)
     {
-        return ptr;
+        return nullptr;
     }
-    
+
+    auto value = parseValue(token);
+    if (lexer_->getNextToken())
+    {
+        throw std::runtime_error("unexpected trailing content after JSON value");
+    }
+
+    return value;
+}
+
+std::shared_ptr<JSObject> JSONParser::parseValue(const std::shared_ptr<JSONToken> &token)
+{
+    if (!token)
+    {
+        throw std::runtime_error("unexpected end of JSON input");
+    }
+
     switch (token->type)
     {
-        case TokenType::LeftBrace:
-            ptr = tokenToJSMap();
-            break;
-        case TokenType::LeftBracket:
-            ptr = tokenToJSArray();
-            break;
-        case TokenType::Null:
-        case TokenType::String:
-        case TokenType::Integer:
-        case TokenType::Float:
-        case TokenType::Boolean:
-            ptr = tokenToPrimitive(token);
-            break;
-        default:
-            throwError("unexcept token");
-            break;
+    case TokenType::String:
+        return std::make_shared<JSString>(token->content);
+    case TokenType::Integer:
+    case TokenType::Float:
+    case TokenType::Boolean:
+        return std::make_shared<JSNumber>(token->content, token->type);
+    case TokenType::Null:
+        return std::make_shared<JSObject>();
+    case TokenType::LeftBracket:
+        return parseArray();
+    case TokenType::LeftBrace:
+        return parseObject();
+    default:
+        throw std::runtime_error("unexpected token in JSON value");
     }
-    
-    return ptr;
 }
 
-std::shared_ptr<JSObject> JSONParser::tokenToPrimitive(std::shared_ptr<JSONToken> &token)
+std::shared_ptr<JSObject> JSONParser::parseArray()
 {
-    std::shared_ptr<JSObject> ptr = nullptr;
-    
-    switch (token->type)
+    auto array = std::make_shared<JSArray>();
+    auto token = lexer_->getNextToken();
+
+    if (!token)
     {
-        case TokenType::Integer:
-        case TokenType::Float:
-        case TokenType::Boolean:
-            ptr = std::make_shared<JSNumber>(token->content, token->type);
-            break;
-        case TokenType::Null:
-            ptr = std::make_shared<JSObject>();
-            break;
-        case TokenType::String:
-            ptr = std::make_shared<JSString>(token->content);
-            break;
-        default:
-            break;
+        throw std::runtime_error("unterminated JSON array");
     }
-    
-    return ptr;
+
+    if (token->type == TokenType::RightBracket)
+    {
+        return array;
+    }
+
+    while (true)
+    {
+        array->addObject(parseValue(token));
+
+        token = lexer_->getNextToken();
+        if (!token)
+        {
+            throw std::runtime_error("unterminated JSON array");
+        }
+
+        if (token->type == TokenType::RightBracket)
+        {
+            break;
+        }
+
+        if (token->type != TokenType::Comma)
+        {
+            throw std::runtime_error("expected ',' or ']' in JSON array");
+        }
+
+        token = lexer_->getNextToken();
+        if (!token || token->type == TokenType::RightBracket)
+        {
+            throw std::runtime_error("trailing comma in JSON array");
+        }
+    }
+
+    return array;
 }
 
-std::shared_ptr<JSArray> JSONParser::tokenToJSArray()
+std::shared_ptr<JSObject> JSONParser::parseObject()
 {
-    std::shared_ptr<JSArray> arrayRef = nullptr;
-    
-    auto token = lexer->getNextToken();
-    while (token && token->type != TokenType::RightBracket)
-    {
-        if (token->isValueType())
-        {
-            if (!arrayRef)
-            {
-                arrayRef = std::make_shared<JSArray>();
-            }
-            
-            auto object = parserMainLoop(token);
-            arrayRef->addObject(object);
-        }
-        
-        token = lexer->getNextToken();
-    }
-    
-    return arrayRef;
-}
+    auto map = std::make_shared<JSMap>();
+    auto token = lexer_->getNextToken();
 
-std::shared_ptr<JSMap> JSONParser::tokenToJSMap()
-{
-    std::shared_ptr<JSMap> mapRef = nullptr;
-    
-    auto key = std::string();
-    auto flag = 0;
-    auto token = lexer->getNextToken();
-    while (token && token->type != TokenType::RightBrace)
+    if (!token)
     {
-        if (flag == 0) //key
-        {
-            if (token->type != TokenType::String)
-            {
-                throwError("key of a map must be string type");
-                break;
-            }
-            
-            if (token->content.empty())
-            {
-                throwError("key is empty of a pair in map");
-                break;
-            }
-            
-            flag = 1;
-            key = std::move(token->content);
-        }
-        else if (flag == 1) //:
-        {
-            if (token->type != TokenType::Colon)
-            {
-                throwError("miss : between key and value");
-                break;
-            }
-            
-            flag = 2;
-        }
-        else if (flag == 2) //value
-        {
-            if (token->type == TokenType::Comma)
-            {
-                flag = 0;
-                key.clear();
-            }
-            else
-            {
-                auto value = parserMainLoop(token);
-                
-                if (!mapRef)
-                {
-                    mapRef = std::make_shared<JSMap>();
-                }
-                mapRef->setObjectAndKey(key, value);
-            }
-        }
-        
-        token = lexer->getNextToken();
+        throw std::runtime_error("unterminated JSON object");
     }
-    
-    return mapRef;
+
+    if (token->type == TokenType::RightBrace)
+    {
+        return map;
+    }
+
+    while (true)
+    {
+        if (token->type != TokenType::String)
+        {
+            throw std::runtime_error("JSON object key must be a string");
+        }
+
+        auto key = token->content;
+
+        auto colon = lexer_->getNextToken();
+        if (!colon || colon->type != TokenType::Colon)
+        {
+            throw std::runtime_error("expected ':' after JSON object key");
+        }
+
+        auto valueToken = lexer_->getNextToken();
+        if (!valueToken)
+        {
+            throw std::runtime_error("unterminated JSON object");
+        }
+
+        map->setObjectAndKey(std::move(key), parseValue(valueToken));
+
+        token = lexer_->getNextToken();
+        if (!token)
+        {
+            throw std::runtime_error("unterminated JSON object");
+        }
+
+        if (token->type == TokenType::RightBrace)
+        {
+            break;
+        }
+
+        if (token->type != TokenType::Comma)
+        {
+            throw std::runtime_error("expected ',' or '}' in JSON object");
+        }
+
+        token = lexer_->getNextToken();
+        if (!token || token->type == TokenType::RightBrace)
+        {
+            throw std::runtime_error("trailing comma in JSON object");
+        }
+    }
+
+    return map;
 }

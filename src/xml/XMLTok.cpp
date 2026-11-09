@@ -1,308 +1,369 @@
 #include "XMLTok.h"
-#include <cctype>
-#include "UtilDef.h"
 
-XMLTok::XMLTok(std::string _content,TokType _type)
+#include <charconv>
+#include <cstdint>
+#include <stdexcept>
+#include <utility>
+
+namespace
 {
-    content = _content;
-    type = _type;
-    isSelfClose = false;
+bool isSpace(char ch)
+{
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
 }
 
-std::ostream & operator << (std::ostream &os,const XMLTok &tok)
+std::string_view trimView(std::string_view text)
 {
-    os<<"type    : "<<tok.type2Str()<<std::endl;
-    os<<"content : "<<tok.content;
-    return os;
-}
-
-std::ostream & operator << (std::ostream &os,const XMLTok *tok)
-{
-    if (tok)
+    while (!text.empty() && isSpace(text.front()))
     {
-        os<<*tok;
+        text.remove_prefix(1);
     }
-    return os;
+    while (!text.empty() && isSpace(text.back()))
+    {
+        text.remove_suffix(1);
+    }
+    return text;
+}
+
+void appendUtf8(std::string &output, std::uint32_t codePoint)
+{
+    if (codePoint <= 0x7F)
+    {
+        output.push_back(static_cast<char>(codePoint));
+    }
+    else if (codePoint <= 0x7FF)
+    {
+        output.push_back(static_cast<char>(0xC0 | (codePoint >> 6)));
+        output.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
+    }
+    else if (codePoint <= 0xFFFF)
+    {
+        output.push_back(static_cast<char>(0xE0 | (codePoint >> 12)));
+        output.push_back(static_cast<char>(0x80 | ((codePoint >> 6) & 0x3F)));
+        output.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
+    }
+    else if (codePoint <= 0x10FFFF)
+    {
+        output.push_back(static_cast<char>(0xF0 | (codePoint >> 18)));
+        output.push_back(static_cast<char>(0x80 | ((codePoint >> 12) & 0x3F)));
+        output.push_back(static_cast<char>(0x80 | ((codePoint >> 6) & 0x3F)));
+        output.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
+    }
+}
+
+std::map<std::string, std::string> parseAttributes(std::string_view text, bool skipLeadingName)
+{
+    std::map<std::string, std::string> attributes;
+    std::size_t index = 0;
+
+    auto skipWhitespace = [&text, &index]() {
+        while (index < text.size() && isSpace(text[index]))
+        {
+            ++index;
+        }
+    };
+
+    skipWhitespace();
+
+    if (skipLeadingName)
+    {
+        auto nameStart = index;
+        while (index < text.size() && !isSpace(text[index]) && text[index] != '=')
+        {
+            ++index;
+        }
+
+        if (index < text.size() && text[index] == '=')
+        {
+            index = nameStart;
+        }
+        else
+        {
+            skipWhitespace();
+        }
+    }
+
+    while (index < text.size())
+    {
+        skipWhitespace();
+        if (index >= text.size())
+        {
+            break;
+        }
+
+        auto keyStart = index;
+        while (index < text.size() && !isSpace(text[index]) && text[index] != '=')
+        {
+            ++index;
+        }
+
+        auto key = trimView(text.substr(keyStart, index - keyStart));
+        skipWhitespace();
+
+        if (index >= text.size() || text[index] != '=')
+        {
+            throw std::runtime_error("attribute is missing '=': " + std::string(key));
+        }
+
+        ++index;
+        skipWhitespace();
+
+        if (index >= text.size())
+        {
+            throw std::runtime_error("attribute is missing a value: " + std::string(key));
+        }
+
+        std::string value;
+        if (text[index] == '"' || text[index] == '\'')
+        {
+            auto quote = text[index++];
+            auto valueStart = index;
+            while (index < text.size() && text[index] != quote)
+            {
+                ++index;
+            }
+            if (index >= text.size())
+            {
+                throw std::runtime_error("unterminated attribute value: " + std::string(key));
+            }
+            value = xml::decodeEntities(text.substr(valueStart, index - valueStart));
+            ++index;
+        }
+        else
+        {
+            auto valueStart = index;
+            while (index < text.size() && !isSpace(text[index]) && text[index] != '>')
+            {
+                ++index;
+            }
+            value = xml::decodeEntities(text.substr(valueStart, index - valueStart));
+        }
+
+        if (!key.empty())
+        {
+            attributes[std::string(key)] = std::move(value);
+        }
+    }
+
+    return attributes;
+}
+} // namespace
+
+std::string xml::decodeEntities(std::string_view text)
+{
+    std::string output;
+    output.reserve(text.size());
+
+    for (std::size_t index = 0; index < text.size(); ++index)
+    {
+        if (text[index] != '&')
+        {
+            output.push_back(text[index]);
+            continue;
+        }
+
+        auto semicolon = text.find(';', index + 1);
+        if (semicolon == std::string_view::npos || semicolon - index > 12)
+        {
+            output.push_back('&');
+            continue;
+        }
+
+        auto entity = text.substr(index + 1, semicolon - index - 1);
+
+        if (entity == "amp")
+        {
+            output.push_back('&');
+        }
+        else if (entity == "lt")
+        {
+            output.push_back('<');
+        }
+        else if (entity == "gt")
+        {
+            output.push_back('>');
+        }
+        else if (entity == "quot")
+        {
+            output.push_back('"');
+        }
+        else if (entity == "apos")
+        {
+            output.push_back('\'');
+        }
+        else if (entity.size() > 1 && entity.front() == '#')
+        {
+            std::uint32_t codePoint = 0;
+            auto digits = entity.substr(1);
+            int base = 10;
+            if (!digits.empty() && (digits.front() == 'x' || digits.front() == 'X'))
+            {
+                base = 16;
+                digits.remove_prefix(1);
+            }
+
+            auto result = std::from_chars(digits.data(), digits.data() + digits.size(), codePoint, base);
+            if (result.ec != std::errc() || result.ptr != digits.data() + digits.size())
+            {
+                output.push_back('&');
+                continue;
+            }
+
+            appendUtf8(output, codePoint);
+        }
+        else
+        {
+            output.push_back('&');
+            continue;
+        }
+
+        index = semicolon;
+    }
+
+    return output;
+}
+
+std::string xml::escapeText(std::string_view text)
+{
+    std::string output;
+    output.reserve(text.size());
+
+    for (auto ch : text)
+    {
+        switch (ch)
+        {
+        case '&':
+            output += "&amp;";
+            break;
+        case '<':
+            output += "&lt;";
+            break;
+        case '>':
+            output += "&gt;";
+            break;
+        default:
+            output.push_back(ch);
+            break;
+        }
+    }
+
+    return output;
+}
+
+std::string xml::escapeAttribute(std::string_view text)
+{
+    std::string output;
+    output.reserve(text.size());
+
+    for (auto ch : text)
+    {
+        switch (ch)
+        {
+        case '&':
+            output += "&amp;";
+            break;
+        case '<':
+            output += "&lt;";
+            break;
+        case '>':
+            output += "&gt;";
+            break;
+        case '"':
+            output += "&quot;";
+            break;
+        case '\'':
+            output += "&apos;";
+            break;
+        default:
+            output.push_back(ch);
+            break;
+        }
+    }
+
+    return output;
+}
+
+XMLTok::XMLTok(std::string _content, TokType _type) : content(std::move(_content)), type(_type)
+{
+}
+
+std::string XMLTok::tagName() const
+{
+    if (type != TokType::TagDeclare && type != TokType::TagEnd)
+    {
+        return {};
+    }
+
+    auto trimmed = trimView(content);
+    auto end = trimmed.find_first_of(" \t\r\n");
+    return std::string(trimmed.substr(0, end));
+}
+
+std::map<std::string, std::string> XMLTok::attribute() const
+{
+    if (type != TokType::TagDeclare)
+    {
+        return {};
+    }
+
+    auto name = tagName();
+    auto trimmed = trimView(content);
+    if (name.size() >= trimmed.size())
+    {
+        return {};
+    }
+
+    return parseAttributes(trimmed.substr(name.size()), false);
+}
+
+std::map<std::string, std::string> XMLTok::fileAttribute() const
+{
+    if (type != TokType::FileAttribute)
+    {
+        return {};
+    }
+
+    return parseAttributes(content, true);
 }
 
 std::string XMLTok::type2Str() const
 {
-    auto str = std::string();
-    
     switch (type)
     {
-        case TokType::Init:
-            str.assign("Init");
-            break;
-        case TokType::TagStart:
-            str.assign("TagStart");
-            break;
-        case TokType::Comment:
-            str.assign("Comment");
-            break;
-        case TokType::FileAttribute:
-            str.assign("FileAttribute");
-            break;
-        case TokType::TagDeclare:
-            str.assign("TagDeclare");
-            break;
-        case TokType::TagEnd:
-            str.assign("TagEnd");
-            break;
-        case TokType::Content:
-            str.assign("Content");
-            break;
-        case TokType::DocType:
-            str.assign("DocType");
-            break;
-        case TokType::CData:
-            str.assign("CData");
-            break;
-        default:
-            break;
+    case TokType::Init:
+        return "Init";
+    case TokType::Comment:
+        return "Comment";
+    case TokType::FileAttribute:
+        return "FileAttribute";
+    case TokType::TagStart:
+        return "TagStart";
+    case TokType::TagDeclare:
+        return "TagDeclare";
+    case TokType::TagEnd:
+        return "TagEnd";
+    case TokType::Content:
+        return "Content";
+    case TokType::DocType:
+        return "DocType";
+    case TokType::CData:
+        return "CData";
     }
-    
-    return str;
+    return "Unknown";
 }
 
-#pragma mark -- XML Element Attributes
-std::string XMLTok::tagName()
+std::ostream &operator<<(std::ostream &os, const XMLTok &tok)
 {
-    auto name = std::string();
-    
-    if (content.empty())
-    {
-        return name;
-    }
-    
-    if (type == TokType::TagDeclare)
-    {
-        auto idx = content.find(" ");
-        if (idx == std::string::npos)
-        {
-            name += content;
-        }
-        else
-        {
-            name = content.substr(0, idx);
-        }
-    }
-    else if (type == TokType::TagEnd)
-    {
-        name += content;
-    }
-    
-    return name;
+    os << "type    : " << tok.type2Str() << std::endl;
+    os << "content : " << tok.content;
+    return os;
 }
 
-std::map<std::string, std::string> XMLTok::attribute()
+std::ostream &operator<<(std::ostream &os, const XMLTok *tok)
 {
-    auto dic = std::map<std::string, std::string>();
-    
-    if (content.empty() || type != TokType::TagDeclare)
+    if (tok)
     {
-        return dic;
+        os << *tok;
     }
-    
-    auto name = tagName();
-    auto nameSize = name.size();
-    if (nameSize == content.size())
-    {
-        return dic;
-    }
-    
-    auto attrStr = content.substr(nameSize);
-    
-    auto state = 1;
-    auto buf = std::pair<std::string, std::string>();
-    for (std::string::size_type i = 0; i < attrStr.size(); ++i)
-    {
-        auto ch = attrStr[i];
-        
-        if (state == 1)
-        {
-            if (ch == '=')
-            {
-                if (buf.first.empty())
-                {
-                    throwError("empty attribute key at tag " + name);
-                }
-                
-                state = 2;
-            }
-            else
-            {
-                if (buf.first.empty())
-                {
-                    if (!isspace(ch))
-                    {
-                        buf.first += ch;
-                    }
-                }
-                else
-                {
-                    buf.first += ch;
-                }
-            }
-        }
-        else if (state == 2)
-        {
-            if (isspace(ch))
-            {
-                auto firstCh = *begin(buf.second);
-                auto lastCh = *(end(buf.second) - 1);
-                
-                auto isDoubleQuote = firstCh == '\"' && lastCh == '\"';
-                auto isSingleQuote = firstCh == '\'' && lastCh == '\'';
-                
-                if (isDoubleQuote || isSingleQuote)
-                {
-                    buf.second = buf.second.substr(1, buf.second.size() - 2);
-                    dic.insert(buf);
-                    buf.first.clear();
-                    buf.second.clear();
-                    state = 1;
-                }
-                else if (i == attrStr.size() - 1)
-                {
-                    throwError("attribute value must inside of the quote");
-                }
-                else
-                {
-                    buf.second += ch;
-                }
-            }
-            else if (i == attrStr.size() - 1)
-            {
-                auto firstCh = buf.second[0];
-                
-                auto isDoubleQuote = ch == '\"' && firstCh == '\"';
-                auto isSingleQuote = ch == '\'' && firstCh == '\'';
-                
-                if (isDoubleQuote || isSingleQuote)
-                {
-                    buf.second = buf.second.substr(1, buf.second.size() - 1);
-                    dic.insert(buf);
-                    buf.first.clear();
-                    buf.second.clear();
-                    state = 1;
-                }
-                else
-                {
-                    throwError("attribute value must inside of the quote");
-                }
-            }
-            else
-            {
-                if (buf.second.empty())
-                {
-                    if (ch == '\"' || ch == '\'')
-                    {
-                        buf.second += ch;
-                    }
-                }
-                else
-                {
-                    buf.second += ch;
-                }
-            }
-        }
-    }
-    
-    return dic;
-}
-
-std::map<std::string, std::string> XMLTok::fileAttribute()
-{
-    auto dic = std::map<std::string, std::string>();
-    
-    if (content.empty() || type != TokType::FileAttribute)
-    {
-        return dic;
-    }
-    
-    auto lexStr = content;
-    
-    auto state = 1;
-    auto buf = std::pair<std::string, std::string>();
-    for (std::string::size_type i = 0; i < lexStr.size(); ++i)
-    {
-        auto ch = lexStr[i];
-        
-        if (state == 1)
-        {
-            if (ch == '=')
-            {
-                if (buf.first.empty())
-                {
-                    throwError("empty attribute key at xml file attribute");
-                }
-                
-                state = 2;
-            }
-            else
-            {
-                if (buf.first.empty())
-                {
-                    if (!isspace(ch))
-                    {
-                        buf.first += ch;
-                    }
-                }
-                else
-                {
-                    buf.first += ch;
-                }
-            }
-        }
-        else if (state == 2)
-        {
-            if (isspace(ch))
-            {
-                if (*begin(buf.second) == '\"' && *(end(buf.second) - 1) == '\"')
-                {
-                    buf.second = buf.second.substr(1, buf.second.size() - 2);
-                    dic.insert(buf);
-                    buf.first.clear();
-                    buf.second.clear();
-                    state = 1;
-                }
-                else
-                {
-                    throwError("attribute value must inside of the quote");
-                }
-            }
-            else if (i == lexStr.size() - 1)
-            {
-                if (ch == '\"' && *begin(buf.second) == '\"')
-                {
-                    buf.second = buf.second.substr(1, buf.second.size() - 1);
-                    dic.insert(buf);
-                    buf.first.clear();
-                    buf.second.clear();
-                    state = 1;
-                }
-                else
-                {
-                    throwError("attribute value must inside of the quote");
-                }
-            }
-            else
-            {
-                if (buf.second.empty())
-                {
-                    if (ch == '\"')
-                    {
-                        buf.second += ch;
-                    }
-                }
-                else
-                {
-                    buf.second += ch;
-                }
-            }
-        }
-    }
-    
-    return dic;
+    return os;
 }

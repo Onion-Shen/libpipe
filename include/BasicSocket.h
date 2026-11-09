@@ -5,35 +5,44 @@
 
 class BasicSocket
 {
-public:
-    BasicSocket(int _domain,SocketType _socktype, AddressFamily _family);
-    ~BasicSocket();
+  public:
+    BasicSocket(int domain, SocketType socktype, AddressFamily family);
+    BasicSocket(net::SocketHandle socketfd, const sockaddr_storage &addr, SocketType socktype);
+    virtual ~BasicSocket();
 
-    BasicSocket(int _socketfd,sockaddr_storage *addr,SocketType _socktype);
+    BasicSocket(const BasicSocket &) = delete;
+    BasicSocket &operator=(const BasicSocket &) = delete;
+    BasicSocket(BasicSocket &&other) noexcept;
+    BasicSocket &operator=(BasicSocket &&other) noexcept;
 
-public:
     bool close();
     bool bind(std::string address, int port);
+    bool bindAddress(const sockaddr *addr, net::SockLen len);
 
-    int sockfd();
-    bool setSocketOpt(int item,int opt,const void *val,socklen_t len);
+    net::SocketHandle handle() const noexcept;
+    bool setSocketOpt(int level, int opt, const void *val, net::SockLen len);
     bool setBlocking(bool block);
+    bool setReuseAddress(bool enable = true);
+    bool setNoDelay(bool enable = true);
 
-    void initParams();
+    bool hasAddress() const noexcept;
+    const sockaddr_storage &addressStorage() const noexcept;
+    net::SockLen addressLength() const noexcept;
 
-    bool initSocketfd();
-    void initSockaddr(std::string &address, int &port);
-public:
+  public:
     int domain;
     SocketType socktype;
     AddressFamily addressFamily;
     // default 256
-    long recvBuffSize;
+    long recvBuffSize = 256;
 
-    sockaddr_storage *sockaddrinfo;
-private:
-    // default -1
-    int socketfd;
+  protected:
+    bool initSocketfd();
+    bool initSockaddr(std::string address, int port);
+
+    net::SocketHandle socketfd = net::kInvalidSocket;
+    sockaddr_storage address{};
+    bool hasAddressValue = false;
 };
 
 #endif

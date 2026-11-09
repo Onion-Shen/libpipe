@@ -1,70 +1,43 @@
 #include "LexerReader.h"
 
+#include <algorithm>
+#include <fstream>
+#include <stdexcept>
+#include <utility>
+
 LexerReader::LexerReader(std::string filePath)
 {
-    inputType = InputType::File;
-    bData = nullptr;
-    stream = new std::ifstream(filePath,std::ios::binary);
-    if (!stream)
+    std::ifstream input(filePath, std::ios::binary);
+    if (!input)
     {
-        throwError("file read error");
+        throw std::runtime_error("cannot open file: " + filePath);
     }
-    else if (!stream->is_open())
-    {
-        delete stream;
-        throwError("file read error");
-    }
-}
 
-LexerReader::LexerReader(std::list<Util::byte> bData)
-{
-    inputType = InputType::BinaryData;
-    stream = nullptr;
-    if (bData.empty())
+    input.seekg(0, std::ios::end);
+    auto size = input.tellg();
+    if (size < 0)
     {
-        return;
+        throw std::runtime_error("cannot read file: " + filePath);
     }
-    this->bData = new std::list<Util::byte>(bData);
-}
 
-LexerReader::~LexerReader()
-{
-    if (stream)
+    data_.resize(static_cast<std::size_t>(size));
+    input.seekg(0, std::ios::beg);
+    if (!data_.empty())
     {
-        stream->close();
-        delete stream;
-        stream = nullptr;
-    }
-    
-    if (bData)
-    {
-        delete bData;
-        bData = nullptr;
-    }
-}
-
-std::tuple<Util::byte,bool> LexerReader::get()
-{
-    if (inputType == InputType::File)
-    {
-        if (stream && !stream->eof())
+        input.read(data_.data(), static_cast<std::streamsize>(data_.size()));
+        if (!input)
         {
-            auto ch = stream->get();
-            if (ch != EOF)
-            {
-                return std::make_tuple(ch,true);
-            }
+            throw std::runtime_error("cannot read file: " + filePath);
         }
     }
-    else if (inputType == InputType::BinaryData)
-    {
-        if (bData && !bData->empty())
-        {
-            auto ch = bData->front();
-            bData->pop_front();
-            return std::make_tuple(ch,true);
-        }
-    }
-    
-    return std::make_tuple(EOF,false);
+}
+
+LexerReader::LexerReader(std::vector<Util::byte> binaryData)
+{
+    data_.assign(reinterpret_cast<const char *>(binaryData.data()), binaryData.size());
+}
+
+void LexerReader::consume(std::size_t count) noexcept
+{
+    offset_ = std::min(offset_ + count, data_.size());
 }

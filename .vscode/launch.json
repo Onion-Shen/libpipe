@@ -1,16 +1,52 @@
 {
-    // 使用 IntelliSense 了解相关属性。 
-    // 悬停以查看现有属性的描述。
-    // 欲了解更多信息，请访问: https://go.microsoft.com/fwlink/?linkid=830387
     "version": "0.2.0",
     "configurations": [
         {
+            "name": "macOS/Linux: debug tests",
             "type": "lldb",
             "request": "launch",
-            "name": "Debug",
-            "program": "${workspaceFolder}/test/Test",
+            "program": "${workspaceFolder}/build/dev/test/libpipe_tests",
             "args": [],
-            "cwd": "${workspaceFolder}"
+            "cwd": "${workspaceFolder}",
+            "preLaunchTask": "cmake: build (dev)"
+        },
+        {
+            "name": "macOS/Linux: debug HTTP server",
+            "type": "lldb",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/dev/examples/http_server",
+            "args": ["8080"],
+            "cwd": "${workspaceFolder}",
+            "preLaunchTask": "cmake: build (dev)"
+        },
+        {
+            "name": "macOS/Linux: debug WebSocket server",
+            "type": "lldb",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/dev/examples/ws_server",
+            "args": ["9002"],
+            "cwd": "${workspaceFolder}",
+            "preLaunchTask": "cmake: build (dev)"
+        },
+        {
+            "name": "Windows: debug tests (MSVC)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/dev/test/libpipe_tests.exe",
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "preLaunchTask": "cmake: build (dev)"
+        },
+        {
+            "name": "Windows: debug HTTP server (MSVC)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/dev/examples/http_server.exe",
+            "args": ["8080"],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "preLaunchTask": "cmake: build (dev)"
         }
     ]
 }

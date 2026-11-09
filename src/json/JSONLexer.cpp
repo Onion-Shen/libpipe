@@ -1,379 +1,372 @@
 #include "JSONLexer.h"
-#include "STLExtern.h"
+
 #include <cctype>
-#include <cstring>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
 
-JSONLexer::JSONLexer(std::string filePath)
+namespace
 {
-    initParams();
-    reader = std::make_shared<LexerReader>(filePath);
+bool isDigit(char ch)
+{
+    return ch >= '0' && ch <= '9';
 }
 
-JSONLexer::JSONLexer(std::list<Util::byte> _binaryData)
+bool isHex(char ch)
 {
-    initParams();
-    reader = std::make_shared<LexerReader>(_binaryData);
+    return isDigit(ch) || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
 }
 
-void JSONLexer::initParams()
+int hexValue(char ch)
 {
-    state = LexerState::Init;
-    cache = new std::deque<Util::byte>();
-}
-
-JSONLexer::~JSONLexer()
-{
-    if (cache)
+    if (isDigit(ch))
     {
-        delete cache;
+        return ch - '0';
+    }
+    if (ch >= 'a' && ch <= 'f')
+    {
+        return ch - 'a' + 10;
+    }
+    return ch - 'A' + 10;
+}
+
+std::uint32_t parseHex4(std::string_view text, std::size_t position)
+{
+    if (position + 4 > text.size())
+    {
+        throw std::runtime_error("truncated \\u escape in JSON string");
+    }
+
+    std::uint32_t value = 0;
+    for (std::size_t index = 0; index < 4; ++index)
+    {
+        auto ch = text[position + index];
+        if (!isHex(ch))
+        {
+            throw std::runtime_error("invalid hex digit in \\u escape");
+        }
+        value = (value << 4) | static_cast<std::uint32_t>(hexValue(ch));
+    }
+    return value;
+}
+
+void appendUtf8(std::string &output, std::uint32_t codePoint)
+{
+    if (codePoint <= 0x7F)
+    {
+        output.push_back(static_cast<char>(codePoint));
+    }
+    else if (codePoint <= 0x7FF)
+    {
+        output.push_back(static_cast<char>(0xC0 | (codePoint >> 6)));
+        output.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
+    }
+    else if (codePoint <= 0xFFFF)
+    {
+        output.push_back(static_cast<char>(0xE0 | (codePoint >> 12)));
+        output.push_back(static_cast<char>(0x80 | ((codePoint >> 6) & 0x3F)));
+        output.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
+    }
+    else
+    {
+        output.push_back(static_cast<char>(0xF0 | (codePoint >> 18)));
+        output.push_back(static_cast<char>(0x80 | ((codePoint >> 12) & 0x3F)));
+        output.push_back(static_cast<char>(0x80 | ((codePoint >> 6) & 0x3F)));
+        output.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
     }
 }
 
-std::tuple<Util::byte,bool> JSONLexer::nextChar()
+bool isLiteralBoundary(char ch)
 {
-    if (cache && !cache->empty())
-    {
-        auto ch = cache->at(0);
-        cache->pop_front();
-        return std::make_tuple(ch,true);
-    }
-    
-    return reader->get();
+    return std::isspace(static_cast<unsigned char>(ch)) || ch == ',' || ch == ']' || ch == '}';
+}
+} // namespace
+
+JSONLexer::JSONLexer(std::string filePath) : reader_(std::move(filePath))
+{
+}
+
+JSONLexer::JSONLexer(std::vector<Util::byte> binaryData) : reader_(std::move(binaryData))
+{
 }
 
 std::shared_ptr<JSONToken> JSONLexer::getNextToken()
 {
-    std::shared_ptr<JSONToken> token = nullptr;
-    
-    while (!token)
+    auto rest = reader_.remaining();
+    while (!rest.empty() && std::isspace(static_cast<unsigned char>(rest.front())))
     {
-        auto result = nextChar();
-        if (std::get<1>(result) == false)
-        {
-            break;
-        }
-        
-        auto ch = std::get<0>(result);
-        switch (state) 
-        {
-            case LexerState::Init:
-                token = initState(ch);
-                break;
-            case LexerState::Number:
-                token = numberState(ch);
-                state = LexerState::Init;
-                break;
-            case LexerState::String:
-                token = stringState(ch);
-                state = LexerState::Init;
-                break;
-            case LexerState::Bool:
-                token = booleanState(ch);
-                state = LexerState::Init;
-                break;
-            case LexerState::Null:
-                token = nullState(ch);
-                state = LexerState::Init;
-                break;
-            default:
-                break;
-        }
+        rest.remove_prefix(1);
     }
-    
+
+    if (rest.empty())
+    {
+        reader_.consume(reader_.remaining().size());
+        return nullptr;
+    }
+
+    std::shared_ptr<JSONToken> token;
+    auto ch = rest.front();
+
+    if (ch == '"')
+    {
+        token = parseString(rest);
+    }
+    else if (ch == '-' || isDigit(ch))
+    {
+        token = parseNumber(rest);
+    }
+    else if (ch == 't' || ch == 'f' || ch == 'n')
+    {
+        token = parseLiteral(rest);
+    }
+    else
+    {
+        token = parsePunctuation(rest);
+    }
+
+    reader_.consume(reader_.remaining().size() - rest.size());
     return token;
 }
 
-std::shared_ptr<JSONToken> JSONLexer::initState(char ch)
+std::shared_ptr<JSONToken> JSONLexer::parseString(std::string_view &rest)
 {
-    std::shared_ptr<JSONToken> token = nullptr;
-    
-    if (ch == '"')
-    {
-        state = LexerState::String;
-    }
-    else if (ch == 't' || ch == 'f')
-    {
-        state = LexerState::Bool;
-        cache->push_back(ch);
-    }
-    else if (ch == '[')
-    {
-        token = std::make_shared<JSONToken>(TokenType::LeftBracket,"[");
-    }
-    else if (ch == ']')
-    {
-        token = std::make_shared<JSONToken>(TokenType::RightBracket,"]");
-    }
-    else if (ch == '{')
-    {
-        token = std::make_shared<JSONToken>(TokenType::LeftBrace,"{");
-    }
-    else if (ch == '}')
-    {
-        token = std::make_shared<JSONToken>(TokenType::RightBrace,"}");
-    }
-    else if (ch == ':')
-    {
-        token = std::make_shared<JSONToken>(TokenType::Colon,":");
-    }
-    else if (isdigit(ch))
-    {
-        state = LexerState::Number;
-        cache->push_back(ch);
-    }
-    else if (ch == 'n')
-    {
-        state = LexerState::Null;
-    }
-    else if (ch == '-')
-    {
-        auto result = nextChar();
-        auto _ch = std::get<0>(result);
-        if (!std::get<1>(result) || !isdigit(_ch))
-        {
-            throwError("unexcept input behind -");
-            return token;
-        }
-        
-        cache->push_back(ch);
-        cache->push_back(_ch);
-        state = LexerState::Number;
-    }
-    else if (ch == ',')
-    {
-        token = std::make_shared<JSONToken>(TokenType::Comma,",");
-    }
-    
-    return token;
-}
+    std::string value;
+    std::size_t index = 1; // skip opening quote
 
-std::shared_ptr<JSONToken> JSONLexer::numberState(char ch)
-{
-    auto numberStr = std::string();
-    if (isdigit(ch))
+    while (index < rest.size())
     {
-        numberStr += ch;
-    }
-    
-    while (1)
-    {
-        auto result = nextChar();
-        if (!std::get<1>(result))
-        {
-            break;
-        }
-        
-        auto next_char = std::get<0>(result);
-        if (isdigit(next_char) || next_char == '.')
-        {
-            numberStr += next_char;
-        }
-        else
-        {
-            cache->push_back(next_char);
-            break;
-        }
-    }
-    
-    if (numberStr.empty())
-    {
-        return nullptr;
-    }
-    
-    auto type = TokenType::Null;
-    
-    if (isInteger(numberStr))
-    {
-        type = TokenType::Integer;
-    }
-    else if (isFloat(numberStr))
-    {
-        type = TokenType::Float;
-    }
-    
-    if (type == TokenType::Null)
-    {
-        throwError("except a number type's input");
-        return nullptr;
-    }
-    
-    if (ch == '-')
-    {
-        numberStr = ch + numberStr;
-    }
-    
-    return std::make_shared<JSONToken>(type, numberStr);
-}
+        auto ch = rest[index];
 
-bool JSONLexer::isInteger(std::string &content)
-{
-    auto size = content.size();
-    if (size == 0)
-    {
-        return false;
-    }
-    
-    auto firstChar = content[0];
-    if (size == 1)
-    {
-        return isdigit(firstChar);
-    }
-    
-    if (!(firstChar >= '1' && firstChar <= '9'))
-    {
-        return false;
-    }
-    
-    auto result = true;
-    for (auto i = 1; i < size; ++i)
-    {
-        if (!isdigit(content[i]))
+        if (ch == '"')
         {
-            result = false;
-            break;
+            rest.remove_prefix(index + 1);
+            return std::make_shared<JSONToken>(TokenType::String, std::move(value));
         }
-    }
-    
-    return result;
-}
 
-bool JSONLexer::isFloat(std::string &content)
-{
-    auto size = content.size();
-    if (size < 3)
-    {
-        return false;
-    }
-    
-    auto index = content.rfind(".");
-    if (index == std::string::npos)
-    {
-        return false;
-    }
-    
-    auto integer = content.substr(0, index);
-    if (!isInteger(integer))
-    {
-        return false;
-    }
-    
-    auto decimal = content.substr(index + 1, size - index);
-    auto result = true;
-    
-    for (auto ch : decimal)
-    {
-        if (!isdigit(ch))
+        if (static_cast<unsigned char>(ch) < 0x20)
         {
-            result = false;
-            break;
+            throw std::runtime_error("unescaped control character in JSON string");
         }
-    }
-    
-    return result;
-}
 
-std::shared_ptr<JSONToken> JSONLexer::stringState(char ch)
-{
-    if (ch == '"')
-    {
-        return std::make_shared<JSONToken>(TokenType::String, "");
-    }
-    
-    auto str = std::string();
-    str += ch;
-    
-    while (1)
-    {
-        auto result = nextChar();
-        if (!std::get<1>(result))
+        if (ch != '\\')
         {
-            throwError("except \" at the end of string");
-            return nullptr;
+            value.push_back(ch);
+            ++index;
+            continue;
         }
-        
-        auto u8_ch = std::get<0>(result);
-        if (u8_ch == '"')
+
+        if (index + 1 >= rest.size())
         {
-            //is escape character
-            auto count = 0;
-            int i = static_cast<int>(str.length() - 1);
-            while (i >= 0)
+            throw std::runtime_error("unterminated escape sequence in JSON string");
+        }
+
+        auto escape = rest[index + 1];
+        switch (escape)
+        {
+        case '"':
+            value.push_back('"');
+            index += 2;
+            break;
+        case '\\':
+            value.push_back('\\');
+            index += 2;
+            break;
+        case '/':
+            value.push_back('/');
+            index += 2;
+            break;
+        case 'b':
+            value.push_back('\b');
+            index += 2;
+            break;
+        case 'f':
+            value.push_back('\f');
+            index += 2;
+            break;
+        case 'n':
+            value.push_back('\n');
+            index += 2;
+            break;
+        case 'r':
+            value.push_back('\r');
+            index += 2;
+            break;
+        case 't':
+            value.push_back('\t');
+            index += 2;
+            break;
+        case 'u':
+        {
+            auto codePoint = parseHex4(rest, index + 2);
+            index += 6;
+
+            if (codePoint >= 0xD800 && codePoint <= 0xDBFF)
             {
-                auto r_ch = str[i];
-                if (r_ch != '\\')
+                if (index + 1 >= rest.size() || rest[index] != '\\' || rest[index + 1] != 'u')
                 {
-                    break;
+                    throw std::runtime_error("unpaired UTF-16 high surrogate in JSON string");
                 }
-                count++;
-                i--;
-            }
 
-            if (count % 2 == 0)
+                auto low = parseHex4(rest, index + 2);
+                if (low < 0xDC00 || low > 0xDFFF)
+                {
+                    throw std::runtime_error("invalid UTF-16 low surrogate in JSON string");
+                }
+
+                codePoint = 0x10000 + ((codePoint - 0xD800) << 10) + (low - 0xDC00);
+                index += 6;
+            }
+            else if (codePoint >= 0xDC00 && codePoint <= 0xDFFF)
             {
-                break;
+                throw std::runtime_error("unpaired UTF-16 low surrogate in JSON string");
             }
-        }
 
-        str += u8_ch;
-    }
-    
-    return std::make_shared<JSONToken>(TokenType::String, str);
-}
-
-std::shared_ptr<JSONToken> JSONLexer::booleanState(char ch)
-{
-    auto length = (ch == 't') ? 3 : ((ch == 'f') ? 4 : 0);
-    if (length == 0)
-    {
-        throwError("except 't' or 'f' at the boolean state");
-        return nullptr;
-    }
-    
-    auto boolVal = std::string();
-    boolVal += ch;
-    
-    for (auto i = 0; i < length; ++i)
-    {
-        auto result = nextChar();
-        if (!std::get<1>(result))
-        {
+            appendUtf8(value, codePoint);
             break;
         }
-        boolVal += std::get<0>(result);
-    }
-    
-    if (boolVal != "true" && boolVal != "false")
-    {
-        throwError("invalid boolean literal");
-        return nullptr;
-    }
-    
-    return std::make_shared<JSONToken>(TokenType::Boolean, std::move(boolVal));
-}
-
-std::shared_ptr<JSONToken> JSONLexer::nullState(char ch)
-{
-    auto nullStr = std::string("n");
-    nullStr += ch;
-    
-    auto count = 2;
-    while (count > 0)
-    {
-        auto result = nextChar();
-        if (!std::get<1>(result))
-        {
-            break;
+        default:
+            throw std::runtime_error("invalid escape sequence in JSON string");
         }
-        nullStr += std::get<0>(result);
-        count--;
     }
-    
-    if (nullStr != "null")
-    {
-        throwError("invalid literal null");
-        return nullptr;
-    }
-    
-    return std::make_shared<JSONToken>(TokenType::Null, std::move(nullStr));
+
+    throw std::runtime_error("unterminated JSON string");
 }
 
+std::shared_ptr<JSONToken> JSONLexer::parseNumber(std::string_view &rest)
+{
+    std::size_t index = 0;
+
+    if (rest[index] == '-')
+    {
+        ++index;
+    }
+
+    if (index >= rest.size() || !isDigit(rest[index]))
+    {
+        throw std::runtime_error("invalid JSON number");
+    }
+
+    if (rest[index] == '0')
+    {
+        ++index;
+        if (index < rest.size() && isDigit(rest[index]))
+        {
+            throw std::runtime_error("leading zero in JSON number");
+        }
+    }
+    else
+    {
+        while (index < rest.size() && isDigit(rest[index]))
+        {
+            ++index;
+        }
+    }
+
+    bool isFloat = false;
+
+    if (index < rest.size() && rest[index] == '.')
+    {
+        isFloat = true;
+        ++index;
+        if (index >= rest.size() || !isDigit(rest[index]))
+        {
+            throw std::runtime_error("JSON number is missing fraction digits");
+        }
+        while (index < rest.size() && isDigit(rest[index]))
+        {
+            ++index;
+        }
+    }
+
+    if (index < rest.size() && (rest[index] == 'e' || rest[index] == 'E'))
+    {
+        isFloat = true;
+        ++index;
+        if (index < rest.size() && (rest[index] == '+' || rest[index] == '-'))
+        {
+            ++index;
+        }
+        if (index >= rest.size() || !isDigit(rest[index]))
+        {
+            throw std::runtime_error("JSON number is missing exponent digits");
+        }
+        while (index < rest.size() && isDigit(rest[index]))
+        {
+            ++index;
+        }
+    }
+
+    auto text = std::string(rest.substr(0, index));
+    rest.remove_prefix(index);
+    return std::make_shared<JSONToken>(isFloat ? TokenType::Float : TokenType::Integer, std::move(text));
+}
+
+std::shared_ptr<JSONToken> JSONLexer::parseLiteral(std::string_view &rest)
+{
+    struct Literal
+    {
+        std::string_view text;
+        TokenType type;
+    };
+
+    static constexpr Literal literals[] = {
+        {"true", TokenType::Boolean},
+        {"false", TokenType::Boolean},
+        {"null", TokenType::Null},
+    };
+
+    for (const auto &literal : literals)
+    {
+        if (rest.substr(0, literal.text.size()) != literal.text)
+        {
+            continue;
+        }
+
+        auto boundary = literal.text.size();
+        if (boundary < rest.size() && !isLiteralBoundary(rest[boundary]))
+        {
+            throw std::runtime_error("invalid literal in JSON input");
+        }
+
+        auto content = std::string(literal.text);
+        rest.remove_prefix(boundary);
+        return std::make_shared<JSONToken>(literal.type, std::move(content));
+    }
+
+    throw std::runtime_error("invalid literal in JSON input");
+}
+
+std::shared_ptr<JSONToken> JSONLexer::parsePunctuation(std::string_view &rest) const
+{
+    TokenType type = TokenType::Null;
+
+    switch (rest.front())
+    {
+    case '{':
+        type = TokenType::LeftBrace;
+        break;
+    case '}':
+        type = TokenType::RightBrace;
+        break;
+    case '[':
+        type = TokenType::LeftBracket;
+        break;
+    case ']':
+        type = TokenType::RightBracket;
+        break;
+    case ':':
+        type = TokenType::Colon;
+        break;
+    case ',':
+        type = TokenType::Comma;
+        break;
+    default:
+        throw std::runtime_error(std::string("unexpected character in JSON input: ") + rest.front());
+    }
+
+    auto content = std::string(1, rest.front());
+    rest.remove_prefix(1);
+    return std::make_shared<JSONToken>(type, std::move(content));
+}

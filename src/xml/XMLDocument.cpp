@@ -2,6 +2,7 @@
 #include <deque>
 #include "STLExtern.h"
 #include "UtilDef.h"
+#include "XMLTok.h"
 
 void XMLDocument::addChildNode(XMLDocument *obj)
 {
@@ -46,7 +47,7 @@ void XMLDocument::setFileAttribute(std::string key, std::string value)
         fileAttribute = new std::map<std::string, std::string>();
     }
     
-    fileAttribute->insert(std::make_pair(key, value));
+    fileAttribute->insert_or_assign(std::move(key), std::move(value));
 }
 
 void XMLDocument::setAttribute(std::string key, std::string value)
@@ -61,7 +62,7 @@ void XMLDocument::setAttribute(std::string key, std::string value)
         attribute = new std::map<std::string, std::string>();
     }
     
-    attribute->insert(std::make_pair(key, value));
+    attribute->insert_or_assign(std::move(key), std::move(value));
 }
 
 XMLDocument::XMLDocument(std::string _tagName,bool _isHTML)
@@ -163,7 +164,7 @@ std::string XMLDocument::nodePrint(int &tabCount)
     {
         for (auto ite = attribute->rbegin();ite != attribute->rend();++ite)
         {
-            out += " " + ite->first + "=" + "\"" + ite->second + "\"";
+            out += " " + ite->first + "=" + "\"" + xml::escapeAttribute(ite->second) + "\"";
         }
     }
     
@@ -184,7 +185,7 @@ std::string XMLDocument::nodePrint(int &tabCount)
             out += "<![CDATA[";
         }
         
-        out += *content;
+        out += isCData ? *content : xml::escapeText(*content);
         
         if (isCData)
         {
@@ -219,7 +220,7 @@ std::string XMLDocument::fileAttrPrint()
         
         for (auto ite = fileAttribute->rbegin();ite != fileAttribute->rend();++ite)
         {
-            out += " " + ite->first + "=" + "\"" + ite->second + "\"";
+            out += " " + ite->first + "=" + "\"" + xml::escapeAttribute(ite->second) + "\"";
         }
         
         out += "?>\n";

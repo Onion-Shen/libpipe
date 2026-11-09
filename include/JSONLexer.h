@@ -1,46 +1,31 @@
-#ifndef JSON_LEXER_h
-#define JSON_LEXER_h
+#ifndef JSON_LEXER_H
+#define JSON_LEXER_H
 
-#include <deque>
-#include <memory>
 #include "JSONToken.h"
-#include "UtilDef.h"
 #include "LexerReader.h"
 
-enum class LexerState
-{
-    Init = 0,
-    Number,
-    String,
-    Bool,
-    Null
-};
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
 
 class JSONLexer
 {
-public:
-    JSONLexer(std::string filePath);
-    JSONLexer(std::list<Util::byte> _binaryData);
+  public:
+    explicit JSONLexer(std::string filePath);
+    explicit JSONLexer(std::vector<Util::byte> binaryData);
 
-    ~JSONLexer();
-public:
+    /// Returns the next JSON token, or nullptr at end of input.
+    /// Throws std::runtime_error on malformed input.
     std::shared_ptr<JSONToken> getNextToken();
-private:
-    void initParams();
-    std::tuple<Util::byte,bool> nextChar();
-    
-    std::shared_ptr<JSONToken> initState(char ch);
-    std::shared_ptr<JSONToken> numberState(char ch);
-    std::shared_ptr<JSONToken> stringState(char ch);
-    std::shared_ptr<JSONToken> booleanState(char ch);
-    std::shared_ptr<JSONToken> nullState(char ch);
-    
-    bool isInteger(std::string &content);
-    bool isFloat(std::string &content);
-private:
-    LexerState state;
-    std::deque<Util::byte> *cache;
-    std::shared_ptr<LexerReader> reader;
+
+  private:
+    std::shared_ptr<JSONToken> parseString(std::string_view &rest);
+    std::shared_ptr<JSONToken> parseNumber(std::string_view &rest);
+    std::shared_ptr<JSONToken> parseLiteral(std::string_view &rest);
+    std::shared_ptr<JSONToken> parsePunctuation(std::string_view &rest) const;
+
+    LexerReader reader_;
 };
 
-#endif 
+#endif

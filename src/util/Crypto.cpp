@@ -1,100 +1,108 @@
 #include "Crypto.h"
-#include <algorithm>
-#include <cstring>
 
-//for base64
+#include "UtilDef.h"
+
 #include <openssl/evp.h>
-#include <openssl/buffer.h>
-#include <openssl/bio.h>
 
-//for sha1
-#include <openssl/sha.h>
+#include <algorithm>
+#include <cctype>
+#include <vector>
 
-std::basic_string<Util::byte> Crypto::sha1encode(Util::byte *src, size_t len)
+std::string Crypto::sha1(const void *data, size_t len)
 {
-    SHA_CTX c;
-    if (!SHA1_Init(&c))
+    if (!data && len > 0)
     {
-        return std::basic_string<Util::byte>();
+        return {};
     }
 
-    auto size = SHA_DIGEST_LENGTH + 1;
-    auto dest = new Util::byte[size];
-    std::fill(dest, dest + size, 0);
+    unsigned char digest[EVP_MAX_MD_SIZE]{};
+    unsigned int digestLength = 0;
 
-    SHA1_Update(&c, src, len);
-    SHA1_Final(dest, &c);
-    OPENSSL_cleanse(&c, sizeof(c));
+    auto *context = EVP_MD_CTX_new();
+    if (!context)
+    {
+        throwError("EVP_MD_CTX_new failed");
+    }
 
-    auto result = std::basic_string<Util::byte>(dest, size);
-    
-    delete[] dest;
-    dest = nullptr;
+    auto ok = EVP_DigestInit_ex(context, EVP_sha1(), nullptr) == 1 &&
+              EVP_DigestUpdate(context, data, len) == 1 &&
+              EVP_DigestFinal_ex(context, digest, &digestLength) == 1;
+    EVP_MD_CTX_free(context);
 
-    return result;
+    if (!ok)
+    {
+        throwError("SHA1 calculation failed");
+    }
+
+    return std::string(reinterpret_cast<const char *>(digest), digestLength);
 }
 
-std::string Crypto::b64encode(std::string buffer, bool newline)
+std::string Crypto::sha1(std::string_view data)
+{
+    return sha1(data.data(), data.size());
+}
+
+std::string Crypto::b64encode(std::string_view buffer, bool newline)
 {
     if (buffer.empty())
     {
-        return std::string();
+        return {};
     }
 
-    auto b64 = BIO_new(BIO_f_base64());
-    if (!newline)
+    std::vector<char> output(4 * ((buffer.size() + 2) / 3) + 1, '\0');
+    auto written = EVP_EncodeBlock(reinterpret_cast<unsigned char *>(output.data()),
+                                   reinterpret_cast<const unsigned char *>(buffer.data()),
+                                   static_cast<int>(buffer.size()));
+    if (written < 0)
     {
-        BIO_set_flags(b64, BIO_FLAGS_BASE64_NO_NL); //write result in one line
+        throwError("base64 encode failed");
     }
 
-    b64 = BIO_push(b64, BIO_new(BIO_s_mem()));
-    BIO_write(b64, buffer.c_str(), buffer.size());
-    BIO_flush(b64);
-
-    BUF_MEM *ptr = nullptr;
-    BIO_get_mem_ptr(b64, &ptr);
-    BIO_set_close(b64, BIO_NOCLOSE);
-
-    BIO_free_all(b64);
-
-    if (!ptr)
+    std::string encoded(output.data(), static_cast<size_t>(written));
+    if (newline)
     {
-        return std::string();
+        encoded += '\n';
     }
-
-    const size_t len = ptr->length;
-    char encodeStr[len];
-    std::copy(ptr->data, ptr->data + len, encodeStr);
-
-    delete ptr;
-    ptr = nullptr;
-
-    return std::string(encodeStr, len);
+    return encoded;
 }
 
-std::string Crypto::b64decode(std::string buffer, bool newline)
+std::string Crypto::b64decode(std::string_view buffer, bool newline)
 {
-    if (buffer.empty())
+    (void)newline;
+
+    std::string compact;
+    compact.reserve(buffer.size());
+    for (auto ch : buffer)
     {
-        return std::string();
+        if (!std::isspace(static_cast<unsigned char>(ch)))
+        {
+            compact.push_back(ch);
+        }
     }
 
-    auto b64 = BIO_new(BIO_f_base64());
-    if (!newline)
+    if (compact.empty() || compact.size() % 4 != 0)
     {
-        BIO_set_flags(b64, BIO_FLAGS_BASE64_NO_NL);
+        return {};
     }
 
-    auto length = buffer.size();
+    std::vector<unsigned char> output((compact.size() / 4) * 3 + 1, 0);
+    auto written = EVP_DecodeBlock(output.data(), reinterpret_cast<const unsigned char *>(compact.data()),
+                                   static_cast<int>(compact.size()));
+    if (written < 0)
+    {
+        return {};
+    }
 
-    auto bmem = BIO_new_mem_buf(const_cast<char *>(buffer.c_str()), length);
-    bmem = BIO_push(b64, bmem);
+    // EVP_DecodeBlock always returns full 3-byte groups; strip '=' padding.
+    auto padding = compact.size() - compact.find_last_not_of('=') - 1;
+    if (padding >= 3)
+    {
+        return {};
+    }
+    return std::string(reinterpret_cast<const char *>(output.data()), static_cast<size_t>(written) - padding);
+}
 
-    char decodeStr[length];
-    std::fill(decodeStr, decodeStr + length, '\0');
-
-    BIO_read(bmem, decodeStr, length);
-    BIO_free_all(bmem);
-
-    return std::string(decodeStr, strlen(decodeStr));
+std::string Crypto::sha1Base64(std::string_view data)
+{
+    return b64encode(sha1(data));
 }

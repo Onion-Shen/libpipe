@@ -1,11 +1,15 @@
 #ifndef HTTP_CLIENT_H
 #define HTTP_CLIENT_H
 
-#include "URL.h"
-#include "HTTPResponse.h"
-#include "HTTPRequest.h"
-#include "TCPSocket.h"
 #include "BIOSocket.h"
+#include "HTTPRequest.h"
+#include "HTTPResponse.h"
+#include "TCPSocket.h"
+#include "URL.h"
+
+#include <memory>
+#include <string>
+#include <string_view>
 
 enum class HTTPMethod
 {
@@ -13,48 +17,50 @@ enum class HTTPMethod
     POST,
     HEAD
 };
-    
+
 class HTTPClient
 {
-public:
-    void setRequestHeader(std::string key,std::string value);
-    
+  public:
+    explicit HTTPClient(std::string url, HTTPMethod method = HTTPMethod::GET);
+    ~HTTPClient() = default;
+
+    HTTPClient(const HTTPClient &) = delete;
+    HTTPClient &operator=(const HTTPClient &) = delete;
+    HTTPClient(HTTPClient &&) = delete;
+    HTTPClient &operator=(HTTPClient &&) = delete;
+
+    void setRequestHeader(std::string key, std::string value);
+    void setRequestBody(std::string_view body);
+
+    /// Performs the request. Returns nullptr on failure; see lastError().
     std::shared_ptr<HTTPResponse> request();
 
-    //default is 10
+    const std::string &lastError() const noexcept { return lastError_; }
+
+    // Default is 10 seconds; zero disables socket timeouts.
     long timeoutSeconds = 10;
-public:
-    HTTPClient(std::string _url, HTTPMethod _method = HTTPMethod::GET) : method(_method)
-    {
-        url = new URL(std::move(_url));
-        isViaSSL = url->scheme == "https";
-        setHttpRequest();
-    }
 
-    ~HTTPClient();
-private:
-    void setHttpRequest();
-    std::string methodStr();
+  private:
+    static std::string methodStr(HTTPMethod method);
 
-    std::shared_ptr<HTTPResponse> requestByTCPSocket();
-    std::string setSocketParams();
-    void setSocketOptions();
-    void sendMsg();
+    bool ensureConnection();
+    bool sendMsg();
     std::shared_ptr<HTTPResponse> recvMsg();
+    bool keepAliveAllowed(const HTTPResponse &response) const;
+
+    void setSocketOptions(TCPSocket &socket);
+    void setSocketOptions(BIOSocket &socket);
     void closeConnection();
 
-    std::shared_ptr<HTTPResponse> requestViaSSL();
-    
-private:
-    HTTPMethod method;
-    URL *url = nullptr;
-    HTTPRequest *httpRequest = nullptr;
+    HTTPMethod method_;
+    URL url_;
+    HTTPRequest httpRequest_;
 
-    TCPSocket *socket = nullptr;
-    bool isConnect = false;
+    std::unique_ptr<TCPSocket> socket_;
+    std::unique_ptr<BIOSocket> socketViaSSL_;
+    bool isConnect_ = false;
 
-    BIOSocket *socketViaSSL = nullptr;
-    bool isViaSSL = false;
+    std::string lastError_;
 };
 
 #endif
