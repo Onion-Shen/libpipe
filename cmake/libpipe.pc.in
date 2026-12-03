@@ -1,0 +1,11 @@
+prefix=@LIBPIPE_PC_PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBPIPE_PC_LIBDIR@
+includedir=@LIBPIPE_PC_INCLUDEDIR@
+
+Name: libpipe
+Description: @PROJECT_DESCRIPTION@
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lpipe
+Libs.private: @LIBPIPE_PC_LIBS_PRIVATE@
+Cflags: -I${includedir}

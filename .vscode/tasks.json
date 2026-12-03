@@ -49,6 +49,65 @@
             "problemMatcher": ["$gcc"]
         },
         {
+            "label": "cmake: test (release)",
+            "type": "shell",
+            "command": "ctest",
+            "args": ["--preset", "release", "--output-on-failure"],
+            "dependsOn": "cmake: build (release)",
+            "group": "test",
+            "problemMatcher": []
+        },
+        {
+            "label": "cmake: build (werror)",
+            "type": "shell",
+            "command": "cmake",
+            "args": ["--build", "--preset", "werror"],
+            "dependsOn": "cmake: configure (werror)",
+            "group": "build",
+            "problemMatcher": ["$gcc"]
+        },
+        {
+            "label": "cmake: configure (werror)",
+            "type": "shell",
+            "command": "cmake",
+            "args": ["--preset", "werror"],
+            "problemMatcher": []
+        },
+        {
+            "label": "cmake: test (werror)",
+            "type": "shell",
+            "command": "ctest",
+            "args": ["--preset", "werror", "--output-on-failure"],
+            "dependsOn": "cmake: build (werror)",
+            "group": "test",
+            "problemMatcher": []
+        },
+        {
+            "label": "cmake: configure (asan)",
+            "type": "shell",
+            "command": "cmake",
+            "args": ["--preset", "asan"],
+            "problemMatcher": []
+        },
+        {
+            "label": "cmake: build (asan)",
+            "type": "shell",
+            "command": "cmake",
+            "args": ["--build", "--preset", "asan"],
+            "dependsOn": "cmake: configure (asan)",
+            "group": "build",
+            "problemMatcher": ["$gcc"]
+        },
+        {
+            "label": "cmake: test (asan)",
+            "type": "shell",
+            "command": "ctest",
+            "args": ["--preset", "asan", "--output-on-failure"],
+            "dependsOn": "cmake: build (asan)",
+            "group": "test",
+            "problemMatcher": []
+        },
+        {
             "label": "cmake: clean (dev)",
             "type": "shell",
             "command": "cmake",

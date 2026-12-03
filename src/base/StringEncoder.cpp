@@ -10,7 +10,9 @@
 #include <cctype>
 #else
 #include <cerrno>
+#ifdef LIBPIPE_HAVE_ICONV
 #include <iconv.h>
+#endif
 #endif
 
 #ifdef _WIN32
@@ -77,22 +79,29 @@ StringEncoder::StringEncoder(const char *from, const char *to)
     toCodePage_ = codePageFor(to);
     valid_ = true;
 #else
+#ifdef LIBPIPE_HAVE_ICONV
     auto handle = iconv_open(to, from);
     if (handle != reinterpret_cast<iconv_t>(-1))
     {
         handle_ = handle;
     }
+#else
+    (void)from;
+    (void)to;
+#endif
 #endif
 }
 
 StringEncoder::~StringEncoder()
 {
 #ifndef _WIN32
+#ifdef LIBPIPE_HAVE_ICONV
     if (handle_)
     {
         iconv_close(static_cast<iconv_t>(handle_));
         handle_ = nullptr;
     }
+#endif
 #endif
 }
 
@@ -101,7 +110,11 @@ bool StringEncoder::valid() const
 #ifdef _WIN32
     return valid_;
 #else
+#ifdef LIBPIPE_HAVE_ICONV
     return handle_ != nullptr;
+#else
+    return false;
+#endif
 #endif
 }
 
@@ -146,6 +159,7 @@ std::string StringEncoder::convert(const char *inBuff, std::size_t inBuffLeft) c
 
     return output;
 #else
+#ifdef LIBPIPE_HAVE_ICONV
     auto handle = static_cast<iconv_t>(handle_);
     iconv(handle, nullptr, nullptr, nullptr, nullptr);
 
@@ -176,5 +190,8 @@ std::string StringEncoder::convert(const char *inBuff, std::size_t inBuffLeft) c
 
     output.resize(output.size() - outputLeft);
     return output;
+#else
+    return {};
+#endif
 #endif
 }

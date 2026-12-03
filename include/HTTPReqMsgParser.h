@@ -61,8 +61,18 @@ class HTTPReqMsgParser
     std::map<std::string, std::string> header;
 
   private:
+    enum class ChunkPhase
+    {
+        SizeLine = 0,
+        Data,
+        DataCrlf,
+        Trailer,
+        Done
+    };
+
     bool parseRequestLine(std::string_view line);
     bool parseHeaderLine(std::string_view line);
+    Status parseChunked();
     void fail(int httpStatus, std::string message);
     void resetMessage();
 
@@ -76,6 +86,14 @@ class HTTPReqMsgParser
     bool headersParsed_ = false;
     int errorStatus_ = 0;
     std::string errorMessage_;
+
+    bool chunked_ = false;
+    ChunkPhase chunkPhase_ = ChunkPhase::SizeLine;
+    size_t chunkScan_ = 0;
+    size_t chunkDataRemaining_ = 0;
+    size_t chunkTrailerBytes_ = 0;
+    size_t messageEnd_ = 0;
+    std::string decodedBody_;
 };
 
 #endif

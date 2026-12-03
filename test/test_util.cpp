@@ -132,6 +132,7 @@ TEST(FileSystem, ReadsBinaryFile)
     EXPECT_TRUE(FileSystem::system()->readFile((directory.path / "missing.bin").string()).empty());
 }
 
+#ifdef LIBPIPE_TEST_HAVE_STRING_ENCODER
 TEST(StringEncoder, ConvertsUTF8ToUTF8)
 {
     StringEncoder encoder("UTF-8", "UTF-8");
@@ -148,6 +149,14 @@ TEST(StringEncoder, RejectsUnknownEncoding)
     EXPECT_FALSE(encoder.valid());
     EXPECT_EQ(encoder.convert("abc"), "");
 }
+#else
+TEST(StringEncoder, UnavailableWithoutIconv)
+{
+    StringEncoder encoder("UTF-8", "UTF-8");
+    EXPECT_FALSE(encoder.valid());
+    EXPECT_EQ(encoder.convert("abc"), "");
+}
+#endif
 
 TEST(U8String, Lengths)
 {

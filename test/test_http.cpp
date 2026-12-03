@@ -39,6 +39,35 @@ TEST(HTTPCommon, Helpers)
     EXPECT_EQ(http::reasonPhrase(999), "Unknown");
 }
 
+TEST(HTTPCommon, ParsesCookieHeader)
+{
+    auto cookies = http::parseCookieHeader("session=abc123; theme=dark; empty= ; malformed; key=a=b");
+    ASSERT_EQ(cookies.size(), 4u);
+    EXPECT_EQ(cookies[0].name, "session");
+    EXPECT_EQ(cookies[0].value, "abc123");
+    EXPECT_EQ(cookies[1].name, "theme");
+    EXPECT_EQ(cookies[1].value, "dark");
+    EXPECT_EQ(cookies[2].name, "empty");
+    EXPECT_EQ(cookies[2].value, "");
+    EXPECT_EQ(cookies[3].name, "key");
+    EXPECT_EQ(cookies[3].value, "a=b");
+
+    EXPECT_TRUE(http::parseCookieHeader("").empty());
+    EXPECT_TRUE(http::parseCookieHeader(" ; ; ").empty());
+}
+
+TEST(HTTPCommon, FormatsSetCookie)
+{
+    EXPECT_EQ(http::formatSetCookie("session", "abc", "Path=/; HttpOnly"), "session=abc; Path=/; HttpOnly");
+    EXPECT_EQ(http::formatSetCookie("a", "1"), "a=1");
+    EXPECT_EQ(http::formatSetCookie("a", "1", "  Path=/  "), "a=1; Path=/");
+
+    EXPECT_EQ(http::formatSetCookie("", "1"), "");
+    EXPECT_EQ(http::formatSetCookie("bad name", "1"), "");
+    EXPECT_EQ(http::formatSetCookie("a", "x;y"), "");
+    EXPECT_EQ(http::formatSetCookie("a", "1", "Path=/\r\nInjected: 1"), "");
+}
+
 TEST(HTTPRequest, SerializesRequest)
 {
     HTTPRequest request;
@@ -174,6 +203,107 @@ TEST(HTTPReqParser, ConsumesBodyIntoRequest)
     EXPECT_EQ(request.body, "hello");
 }
 
+TEST(HTTPReqParser, DecodesChunkedRequestBody)
+{
+    HTTPReqMsgParser parser;
+    parser.addToCache(std::string_view("POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+                                       "4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"));
+    ASSERT_EQ(parser.parse(), HTTPReqMsgParser::Status::Complete);
+    EXPECT_EQ(parser.header.at("Transfer-Encoding"), "chunked");
+
+    HTTPRequest request;
+    parser.msg2req(request);
+    EXPECT_EQ(request.body, "Wikipedia");
+}
+
+TEST(HTTPReqParser, DecodesChunkedRequestBodyIncrementally)
+{
+    HTTPReqMsgParser parser;
+    parser.addToCache(std::string_view("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWi"));
+    EXPECT_EQ(parser.parse(), HTTPReqMsgParser::Status::Incomplete);
+
+    parser.addToCache(std::string_view("ki\r\n0\r\n\r\n"));
+    ASSERT_EQ(parser.parse(), HTTPReqMsgParser::Status::Complete);
+
+    HTTPRequest request;
+    parser.msg2req(request);
+    EXPECT_EQ(request.body, "Wiki");
+}
+
+TEST(HTTPReqParser, DecodesChunkedExtensionsAndTrailers)
+{
+    HTTPReqMsgParser parser;
+    parser.addToCache(std::string_view("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+                                       "3;name=value\r\nabc\r\n0\r\nX-Trailer: 1\r\n\r\n"));
+    ASSERT_EQ(parser.parse(), HTTPReqMsgParser::Status::Complete);
+
+    HTTPRequest request;
+    parser.msg2req(request);
+    EXPECT_EQ(request.body, "abc");
+}
+
+TEST(HTTPReqParser, HandlesPipelinedRequestAfterChunked)
+{
+    HTTPReqMsgParser parser;
+    parser.addToCache(std::string_view("POST /first HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"
+                                       "GET /second HTTP/1.1\r\n\r\n"));
+
+    HTTPRequest first;
+    ASSERT_EQ(parser.parse(), HTTPReqMsgParser::Status::Complete);
+    parser.msg2req(first);
+    EXPECT_EQ(first.body, "ok");
+
+    HTTPRequest second;
+    ASSERT_EQ(parser.parse(), HTTPReqMsgParser::Status::Complete);
+    parser.msg2req(second);
+    EXPECT_EQ(second.path, "/second");
+}
+
+TEST(HTTPReqParser, TakeRemainingAfterChunked)
+{
+    HTTPReqMsgParser parser;
+    parser.addToCache(std::string_view("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\nNEXT"));
+    ASSERT_EQ(parser.parse(), HTTPReqMsgParser::Status::Complete);
+    EXPECT_EQ(parser.takeRemaining(), "NEXT");
+}
+
+TEST(HTTPReqParser, RejectsContentLengthWithChunked)
+{
+    HTTPReqMsgParser parser;
+    parser.addToCache(std::string_view(
+        "POST / HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"));
+    EXPECT_EQ(parser.parse(), HTTPReqMsgParser::Status::Error);
+    EXPECT_EQ(parser.errorStatus(), 400);
+}
+
+TEST(HTTPReqParser, RejectsInvalidChunkFraming)
+{
+    auto parseError = [](std::string_view text) {
+        HTTPReqMsgParser parser;
+        parser.addToCache(text);
+        auto status = parser.parse();
+        return std::make_pair(status, parser.errorStatus());
+    };
+
+    auto invalidSize = parseError("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n");
+    EXPECT_EQ(invalidSize.first, HTTPReqMsgParser::Status::Error);
+    EXPECT_EQ(invalidSize.second, 400);
+
+    auto missingTerminator =
+        parseError("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nxY\r\n0\r\n\r\n");
+    EXPECT_EQ(missingTerminator.first, HTTPReqMsgParser::Status::Error);
+    EXPECT_EQ(missingTerminator.second, 400);
+}
+
+TEST(HTTPReqParser, EnforcesChunkedBodyLimit)
+{
+    HTTPReqMsgParser parser;
+    parser.setLimits(1024, 4);
+    parser.addToCache(std::string_view("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n"));
+    EXPECT_EQ(parser.parse(), HTTPReqMsgParser::Status::Error);
+    EXPECT_EQ(parser.errorStatus(), 413);
+}
+
 TEST(HTTPReqParser, MergesDuplicateHeaders)
 {
     HTTPReqMsgParser parser;
@@ -237,7 +367,7 @@ TEST(HTTPReqParser, ReportsErrors)
 TEST(HTTPReqParser, ReportsErrorStatusAndMessage)
 {
     HTTPReqMsgParser parser;
-    parser.addToCache(std::string_view("GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"));
+    parser.addToCache(std::string_view("GET / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n"));
     EXPECT_EQ(parser.parse(), HTTPReqMsgParser::Status::Error);
     EXPECT_EQ(parser.errorStatus(), 501);
     EXPECT_FALSE(parser.errorMessage().empty());

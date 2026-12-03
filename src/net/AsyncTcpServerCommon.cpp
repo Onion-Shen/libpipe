@@ -75,6 +75,8 @@ AsyncTcpServer::~AsyncTcpServer()
 void AsyncTcpServer::stop()
 {
     stopRequested_.store(true);
+    // Interrupt a blocked wait() so shutdown does not wait for pollInterval.
+    poller_.wake();
 }
 
 bool AsyncTcpServer::isRunning() const noexcept

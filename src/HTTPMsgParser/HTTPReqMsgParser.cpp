@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdint>
 #include <utility>
 
 namespace
@@ -55,6 +56,14 @@ void HTTPReqMsgParser::resetMessage()
     status_ = Status::Incomplete;
     errorStatus_ = 0;
     errorMessage_.clear();
+
+    chunked_ = false;
+    chunkPhase_ = ChunkPhase::SizeLine;
+    chunkScan_ = 0;
+    chunkDataRemaining_ = 0;
+    chunkTrailerBytes_ = 0;
+    messageEnd_ = 0;
+    decodedBody_.clear();
 }
 
 void HTTPReqMsgParser::initParams()
@@ -71,7 +80,7 @@ std::string HTTPReqMsgParser::takeRemaining()
     // (pipelined requests or a protocol switch payload).
     if (status_ == Status::Complete && headersParsed_)
     {
-        auto consumed = bodyStart_ + static_cast<size_t>(contentLength_);
+        auto consumed = chunked_ ? messageEnd_ : bodyStart_ + static_cast<size_t>(contentLength_);
         if (consumed < buffer_.size())
         {
             remaining = buffer_.substr(consumed);
@@ -164,9 +173,24 @@ HTTPReqMsgParser::Status HTTPReqMsgParser::parse()
         bodyStart_ = headerEnd + terminatorLength;
         headersParsed_ = true;
 
-        if (auto transferEncoding = http::findHeader(header, "Transfer-Encoding"))
+        auto transferEncoding = http::findHeader(header, "Transfer-Encoding");
+        auto contentLength = http::findHeader(header, "Content-Length");
+
+        if (transferEncoding)
         {
-            if (!http::iequals(*transferEncoding, "identity"))
+            auto value = http::trim(*transferEncoding);
+            if (http::iequals(value, "chunked"))
+            {
+                // Transfer-Encoding wins over Content-Length per RFC 9112, but
+                // accepting both is a request-smuggling vector.
+                if (contentLength)
+                {
+                    fail(400, "both Content-Length and Transfer-Encoding present");
+                    return status_;
+                }
+                chunked_ = true;
+            }
+            else if (!http::iequals(value, "identity"))
             {
                 fail(501, "unsupported transfer encoding");
                 return status_;
@@ -174,7 +198,7 @@ HTTPReqMsgParser::Status HTTPReqMsgParser::parse()
         }
 
         contentLength_ = 0;
-        if (auto contentLength = http::findHeader(header, "Content-Length"))
+        if (!chunked_ && contentLength)
         {
             long long value = 0;
             auto begin = contentLength->data();
@@ -192,6 +216,21 @@ HTTPReqMsgParser::Status HTTPReqMsgParser::parse()
             }
             contentLength_ = value;
         }
+
+        if (chunked_)
+        {
+            chunkPhase_ = ChunkPhase::SizeLine;
+            chunkScan_ = bodyStart_;
+            chunkDataRemaining_ = 0;
+            chunkTrailerBytes_ = 0;
+            messageEnd_ = 0;
+            decodedBody_.clear();
+        }
+    }
+
+    if (chunked_)
+    {
+        return parseChunked();
     }
 
     auto available = buffer_.size() >= bodyStart_ ? buffer_.size() - bodyStart_ : 0;
@@ -200,6 +239,179 @@ HTTPReqMsgParser::Status HTTPReqMsgParser::parse()
         status_ = Status::Complete;
     }
     return status_;
+}
+
+HTTPReqMsgParser::Status HTTPReqMsgParser::parseChunked()
+{
+    while (true)
+    {
+        switch (chunkPhase_)
+        {
+        case ChunkPhase::SizeLine:
+        {
+            auto lineEnd = buffer_.find('\n', chunkScan_);
+            if (lineEnd == std::string::npos)
+            {
+                if (buffer_.size() - chunkScan_ > maxHeaderBytes_)
+                {
+                    fail(400, "chunk size line too long");
+                }
+                return status_;
+            }
+
+            std::string_view line(buffer_.data() + chunkScan_, lineEnd - chunkScan_);
+            if (!line.empty() && line.back() == '\r')
+            {
+                line.remove_suffix(1);
+            }
+            chunkScan_ = lineEnd + 1;
+
+            auto extension = line.find(';');
+            auto sizeText = http::trim(line.substr(0, extension));
+            if (sizeText.empty() || sizeText.find_first_of(" \t") != std::string::npos)
+            {
+                fail(400, "invalid chunk size");
+                return status_;
+            }
+
+            std::uintmax_t size = 0;
+            auto begin = sizeText.data();
+            auto end = sizeText.data() + sizeText.size();
+            auto result = std::from_chars(begin, end, size, 16);
+            if (result.ec != std::errc() || result.ptr != end)
+            {
+                if (result.ec == std::errc::result_out_of_range)
+                {
+                    fail(413, "chunk size too large");
+                }
+                else
+                {
+                    fail(400, "invalid chunk size");
+                }
+                return status_;
+            }
+
+            if (decodedBody_.size() > maxBodyBytes_ || size > maxBodyBytes_ - decodedBody_.size())
+            {
+                fail(413, "request body too large");
+                return status_;
+            }
+
+            if (size == 0)
+            {
+                chunkPhase_ = ChunkPhase::Trailer;
+                chunkTrailerBytes_ = 0;
+                continue;
+            }
+
+            chunkDataRemaining_ = static_cast<size_t>(size);
+            chunkPhase_ = ChunkPhase::Data;
+            continue;
+        }
+
+        case ChunkPhase::Data:
+        {
+            auto available = buffer_.size() - chunkScan_;
+            auto take = std::min(available, chunkDataRemaining_);
+            if (take > 0)
+            {
+                decodedBody_.append(buffer_.data() + chunkScan_, take);
+                chunkScan_ += take;
+                chunkDataRemaining_ -= take;
+            }
+
+            if (chunkDataRemaining_ > 0)
+            {
+                return status_;
+            }
+
+            chunkPhase_ = ChunkPhase::DataCrlf;
+            continue;
+        }
+
+        case ChunkPhase::DataCrlf:
+        {
+            if (chunkScan_ >= buffer_.size())
+            {
+                return status_;
+            }
+
+            if (buffer_[chunkScan_] == '\r')
+            {
+                if (chunkScan_ + 1 >= buffer_.size())
+                {
+                    return status_;
+                }
+                if (buffer_[chunkScan_ + 1] != '\n')
+                {
+                    fail(400, "missing CRLF after chunk data");
+                    return status_;
+                }
+                chunkScan_ += 2;
+            }
+            else if (buffer_[chunkScan_] == '\n')
+            {
+                chunkScan_ += 1;
+            }
+            else
+            {
+                fail(400, "missing CRLF after chunk data");
+                return status_;
+            }
+
+            chunkPhase_ = ChunkPhase::SizeLine;
+            continue;
+        }
+
+        case ChunkPhase::Trailer:
+        {
+            auto lineEnd = buffer_.find('\n', chunkScan_);
+            if (lineEnd == std::string::npos)
+            {
+                if (buffer_.size() - chunkScan_ + chunkTrailerBytes_ > maxHeaderBytes_)
+                {
+                    fail(431, "chunk trailer too large");
+                }
+                return status_;
+            }
+
+            std::string_view line(buffer_.data() + chunkScan_, lineEnd - chunkScan_);
+            chunkTrailerBytes_ += lineEnd + 1 - chunkScan_;
+            chunkScan_ = lineEnd + 1;
+
+            if (chunkTrailerBytes_ > maxHeaderBytes_)
+            {
+                fail(431, "chunk trailer too large");
+                return status_;
+            }
+
+            if (!line.empty() && line.back() == '\r')
+            {
+                line.remove_suffix(1);
+            }
+
+            if (line.empty())
+            {
+                chunkPhase_ = ChunkPhase::Done;
+                messageEnd_ = chunkScan_;
+                status_ = Status::Complete;
+                return status_;
+            }
+
+            auto colon = line.find(':');
+            if (colon == std::string_view::npos || colon == 0)
+            {
+                fail(400, "malformed chunk trailer");
+                return status_;
+            }
+            continue;
+        }
+
+        case ChunkPhase::Done:
+            status_ = Status::Complete;
+            return status_;
+        }
+    }
 }
 
 bool HTTPReqMsgParser::parseRequestLine(std::string_view line)
@@ -290,6 +502,14 @@ void HTTPReqMsgParser::msg2req(HTTPRequest &request)
     request.initParameter();
     request.setRequestLine(method, path, version);
     request.header = header;
+
+    if (chunked_)
+    {
+        request.body = std::move(decodedBody_);
+        buffer_.erase(0, messageEnd_);
+        resetMessage();
+        return;
+    }
 
     auto bodySize = static_cast<size_t>(contentLength_);
     if (bodyStart_ + bodySize <= buffer_.size() && bodySize > 0)

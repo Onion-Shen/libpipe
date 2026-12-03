@@ -1,6 +1,10 @@
 build/
 lib/
 cmake-build-*/
+_CPack_Packages/
+libpipe-*-src.*
+libpipe-*-static-*.*
+libpipe-*-shared-*.*
 .vscode/browse.vc.db
 .vscode/browse.vc.db-*
 .vscode/browse.vc.db.lock

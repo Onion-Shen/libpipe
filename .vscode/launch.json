@@ -6,9 +6,22 @@
             "type": "lldb",
             "request": "launch",
             "program": "${workspaceFolder}/build/dev/test/libpipe_tests",
-            "args": [],
+            "args": ["--gtest_color=yes"],
             "cwd": "${workspaceFolder}",
             "preLaunchTask": "cmake: build (dev)"
+        },
+        {
+            "name": "macOS/Linux: debug tests (sanitizers)",
+            "type": "lldb",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/asan/test/libpipe_tests",
+            "args": ["--gtest_color=yes"],
+            "cwd": "${workspaceFolder}",
+            "env": {
+                "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1:halt_on_error=1",
+                "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+            },
+            "preLaunchTask": "cmake: build (asan)"
         },
         {
             "name": "macOS/Linux: debug HTTP server",
@@ -33,7 +46,7 @@
             "type": "cppvsdbg",
             "request": "launch",
             "program": "${workspaceFolder}/build/dev/test/libpipe_tests.exe",
-            "args": [],
+            "args": ["--gtest_color=yes"],
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal",
             "preLaunchTask": "cmake: build (dev)"
@@ -44,6 +57,16 @@
             "request": "launch",
             "program": "${workspaceFolder}/build/dev/examples/http_server.exe",
             "args": ["8080"],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "preLaunchTask": "cmake: build (dev)"
+        },
+        {
+            "name": "Windows: debug WebSocket server (MSVC)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/dev/examples/ws_server.exe",
+            "args": ["9002"],
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal",
             "preLaunchTask": "cmake: build (dev)"

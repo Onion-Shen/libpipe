@@ -1,42 +1,15 @@
 {
+    "version": 4,
     "configurations": [
         {
-            "name": "macOS",
-            "compileCommands": "${workspaceFolder}/build/dev/compile_commands.json",
-            "includePath": [
-                "${workspaceFolder}/include",
-                "/opt/homebrew/opt/openssl@3/include",
-                "/usr/local/opt/openssl@3/include",
-                "/opt/homebrew/include",
-                "/usr/local/include"
-            ],
-            "compilerPath": "/usr/bin/clang++",
-            "cStandard": "c11",
-            "cppStandard": "c++20",
-            "intelliSenseMode": "macos-clang-x64"
-        },
-        {
-            "name": "Linux",
+            "name": "libpipe",
             "compileCommands": "${workspaceFolder}/build/dev/compile_commands.json",
             "includePath": [
                 "${workspaceFolder}/include"
             ],
-            "compilerPath": "/usr/bin/g++",
             "cStandard": "c11",
             "cppStandard": "c++20",
-            "intelliSenseMode": "linux-gcc-x64"
-        },
-        {
-            "name": "Windows",
-            "compileCommands": "${workspaceFolder}/build/dev/compile_commands.json",
-            "includePath": [
-                "${workspaceFolder}/include"
-            ],
-            "compilerPath": "cl.exe",
-            "cStandard": "c11",
-            "cppStandard": "c++20",
-            "intelliSenseMode": "windows-msvc-x64"
+            "intelliSenseMode": "${default}"
         }
-    ],
-    "version": 4
+    ]
 }

@@ -1,4 +1,5 @@
 #include "HTTPClient.h"
+#include "HTTPRecvMsgParser.h"
 #include "HTTPServer.h"
 #include "TCPSocket.h"
 #include "WSServer.h"
@@ -227,6 +228,51 @@ TEST(HTTPServerIntegration, ServesRequests)
         EXPECT_EQ(response->statusCode, 500);
         EXPECT_EQ(response->body, "Internal Server Error");
     }
+}
+
+TEST(HTTPServerIntegration, AcceptsChunkedRequestBodies)
+{
+    HTTPServer server(0);
+    std::function<void(HTTPRequest &, HTTPResponse &)> handler = [](HTTPRequest &request, HTTPResponse &response) {
+        response.setContentType("text/plain; charset=utf-8");
+        response.setBody(request.body);
+    };
+
+    ServerThread<HTTPServer> runner(server, [&]() { server.loop(handler); });
+    runner.start();
+
+    TCPSocket client;
+    ASSERT_TRUE(client.connect("127.0.0.1", server.port()));
+    setReceiveTimeout(client, 5);
+
+    const std::string request =
+        "POST /echo HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Connection: close\r\n\r\n"
+        "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    ASSERT_TRUE(client.sendAll(request.data(), request.size()));
+
+    std::string raw;
+    char chunk[4096];
+    while (true)
+    {
+        auto received = client.receive(chunk, sizeof(chunk));
+        if (received <= 0)
+        {
+            break;
+        }
+        raw.append(chunk, static_cast<std::size_t>(received));
+    }
+
+    HTTPRecvMsgParser parser;
+    parser.addToCache(raw);
+    parser.markEof();
+    ASSERT_TRUE(parser.is_parse_msg()) << parser.errorMessage();
+    auto response = parser.msg2res();
+    ASSERT_NE(response, nullptr);
+    EXPECT_EQ(response->statusCode, 200);
+    EXPECT_EQ(response->body, "hello world");
 }
 
 TEST(WSServerIntegration, HandshakeEchoPingAndClose)

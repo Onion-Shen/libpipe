@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <utility>
 
 namespace http
 {
@@ -126,5 +127,92 @@ std::string reasonPhrase(int statusCode)
     default:
         return "Unknown";
     }
+}
+
+namespace
+{
+bool isCookieNameValid(std::string_view name)
+{
+    if (name.empty())
+    {
+        return false;
+    }
+    for (auto ch : name)
+    {
+        auto value = static_cast<unsigned char>(ch);
+        if (value <= 0x20 || ch == ';' || ch == ',' || ch == '=')
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isCookieValueValid(std::string_view value)
+{
+    for (auto ch : value)
+    {
+        auto code = static_cast<unsigned char>(ch);
+        if (ch == ';' || ch == '\r' || ch == '\n' || code < 0x20)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+} // namespace
+
+std::vector<Cookie> parseCookieHeader(std::string_view header)
+{
+    std::vector<Cookie> cookies;
+
+    size_t position = 0;
+    while (position <= header.size())
+    {
+        auto semicolon = header.find(';', position);
+        auto part = header.substr(position, semicolon == std::string_view::npos ? std::string_view::npos
+                                                                              : semicolon - position);
+
+        auto equals = part.find('=');
+        if (equals != std::string_view::npos)
+        {
+            auto name = trim(part.substr(0, equals));
+            auto value = trim(part.substr(equals + 1));
+            if (!name.empty())
+            {
+                cookies.push_back(Cookie{std::move(name), std::move(value)});
+            }
+        }
+
+        if (semicolon == std::string_view::npos)
+        {
+            break;
+        }
+        position = semicolon + 1;
+    }
+
+    return cookies;
+}
+
+std::string formatSetCookie(std::string_view name, std::string_view value, std::string_view attributes)
+{
+    if (!isCookieNameValid(name) || !isCookieValueValid(value) || !isValidHeaderText(attributes))
+    {
+        return {};
+    }
+
+    std::string result;
+    result.reserve(name.size() + value.size() + attributes.size() + 3);
+    result.append(name);
+    result.push_back('=');
+    result.append(value);
+
+    auto trimmed = trim(attributes);
+    if (!trimmed.empty())
+    {
+        result.append("; ");
+        result.append(trimmed);
+    }
+    return result;
 }
 } // namespace http
